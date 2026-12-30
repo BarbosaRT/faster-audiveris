@@ -3,6 +3,11 @@ name = "faster-audiveris"
 version = "0.2.0"
 edition = "2021"
 description = "Blazing-fast, parallel Rust OMR engine (PDF/image -> MusicXML 4.0) targeting multi-staff chamber scans."
+license = "MIT"
+repository = "https://github.com/BarbosaRT/faster-audiveris"
+readme = "README.md"
+keywords = ["omr", "musicxml", "sheet-music", "pdf", "rust"]
+categories = ["multimedia", "command-line-utilities"]
 
 [dependencies]
 anyhow = "1.0"

@@ -24,14 +24,17 @@ pub struct MusicXmlMetrics {
     pub rests: usize,
     pub chords: usize,
     pub beams: usize,
+    pub secondary_beams: usize,
     pub accidentals: usize,
     pub dots: usize,
     pub trills: usize,
     pub dynamics: usize,
     pub wedges: usize,
+    pub unclosed_wedges: usize,
     pub slurs: usize,
     pub articulations: usize,
     pub tuplets: usize,
+    pub duration_type_mismatches: usize,
     pub clef_tags: usize,
     pub key_changes: usize,
 }
@@ -100,10 +103,16 @@ pub fn analyze_musicxml_str(xml: &str, label: &str) -> Result<MusicXmlMetrics> {
     let mut note_is_chord = false;
     let mut note_is_grace = false;
     let mut note_is_rest = false;
+    let mut note_is_whole_meas_rest = false;
     let mut note_dur = 0i64;
+    let mut note_type = String::new();
+    let mut note_dots = 0u32;
+    let mut note_actual: Option<i64> = None;
+    let mut note_normal: Option<i64> = None;
     let mut note_voice = String::from("1");
     let mut cur_text_tag = String::new();
     let mut part_keys_seen = 0usize;
+    let mut open_wedges = 0isize;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -137,13 +146,32 @@ pub fn analyze_musicxml_str(xml: &str, label: &str) -> Result<MusicXmlMetrics> {
                     note_is_chord = false;
                     note_is_grace = false;
                     note_is_rest = false;
+                    note_is_whole_meas_rest = false;
                     note_dur = 0;
+                    note_type.clear();
+                    note_dots = 0;
+                    note_actual = None;
+                    note_normal = None;
                     note_voice = "1".to_string();
                 } else if tag == "rest" && in_note {
                     note_is_rest = true;
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"measure" && a.value.as_ref() == b"yes" {
+                            note_is_whole_meas_rest = true;
+                        }
+                    }
                     metrics.rests += 1;
                 } else if tag == "beam" {
                     metrics.beams += 1;
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"number" {
+                            if let Ok(n) = String::from_utf8_lossy(&a.value).parse::<u8>() {
+                                if n >= 2 {
+                                    metrics.secondary_beams += 1;
+                                }
+                            }
+                        }
+                    }
                 } else if tag == "accidental" {
                     metrics.accidentals += 1;
                 } else if tag == "dynamics" {
@@ -163,6 +191,15 @@ pub fn analyze_musicxml_str(xml: &str, label: &str) -> Result<MusicXmlMetrics> {
                     metrics.slurs += 1;
                 } else if tag == "wedge" {
                     metrics.wedges += 1;
+                    for a in e.attributes().flatten() {
+                        if a.key.as_ref() == b"type" {
+                            match a.value.as_ref() {
+                                b"crescendo" | b"diminuendo" => open_wedges += 1,
+                                b"stop" => open_wedges = (open_wedges - 1).max(0),
+                                _ => {}
+                            }
+                        }
+                    }
                 } else if tag == "tuplet" || tag == "time-modification" {
                     metrics.tuplets += 1;
                 }
@@ -181,12 +218,33 @@ pub fn analyze_musicxml_str(xml: &str, label: &str) -> Result<MusicXmlMetrics> {
                     }
                     "rest" if in_note => {
                         note_is_rest = true;
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == b"measure" && a.value.as_ref() == b"yes" {
+                                note_is_whole_meas_rest = true;
+                            }
+                        }
                         metrics.rests += 1;
                     }
-                    "dot" => metrics.dots += 1,
+                    "dot" => {
+                        metrics.dots += 1;
+                        if in_note {
+                            note_dots += 1;
+                        }
+                    }
                     "trill-mark" => metrics.trills += 1,
                     "slur" => metrics.slurs += 1,
-                    "wedge" => metrics.wedges += 1,
+                    "wedge" => {
+                        metrics.wedges += 1;
+                        for a in e.attributes().flatten() {
+                            if a.key.as_ref() == b"type" {
+                                match a.value.as_ref() {
+                                    b"crescendo" | b"diminuendo" => open_wedges += 1,
+                                    b"stop" => open_wedges = (open_wedges - 1).max(0),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     "dynamics" => metrics.dynamics += 1,
                     _ => {}
                 }
@@ -200,6 +258,17 @@ pub fn analyze_musicxml_str(xml: &str, label: &str) -> Result<MusicXmlMetrics> {
                         "duration" => {
                             if let Ok(v) = txt.parse::<i64>() {
                                 note_dur = v;
+                            }
+                        }
+                        "type" => note_type = txt,
+                        "actual-notes" => {
+                            if let Ok(v) = txt.parse::<i64>() {
+                                note_actual = Some(v.max(1));
+                            }
+                        }
+                        "normal-notes" => {
+                            if let Ok(v) = txt.parse::<i64>() {
+                                note_normal = Some(v.max(1));
                             }
                         }
                         "voice" => note_voice = txt,
@@ -249,9 +318,18 @@ pub fn analyze_musicxml_str(xml: &str, label: &str) -> Result<MusicXmlMetrics> {
                     if metrics.measures_per_part == 0 {
                         metrics.measures_per_part = cur_part_measures;
                     }
+                    metrics.unclosed_wedges += open_wedges.max(0) as usize;
+                    open_wedges = 0;
                 } else if tag == "note" {
                     if !note_is_rest {
                         metrics.notes += 1;
+                    }
+                    if !note_is_grace && !note_is_whole_meas_rest && !note_type.is_empty() {
+                        if let Some(exp) = expected_note_ticks(div, &note_type, note_dots, note_actual, note_normal) {
+                            if exp != note_dur {
+                                metrics.duration_type_mismatches += 1;
+                            }
+                        }
                     }
                     if !note_is_chord && !note_is_grace {
                         cursor += note_dur;
@@ -340,6 +418,18 @@ pub fn print_comparison(cmp: &BenchmarkComparison) {
     );
     println!(
         "{:<28} {:>22} {:>22}",
+        "Duration/type mismatches", cmp.baseline.duration_type_mismatches, cmp.ours.duration_type_mismatches
+    );
+    println!(
+        "{:<28} {:>22} {:>22}",
+        "Secondary+ beams (>=2)", cmp.baseline.secondary_beams, cmp.ours.secondary_beams
+    );
+    println!(
+        "{:<28} {:>22} {:>22}",
+        "Unclosed wedges", cmp.baseline.unclosed_wedges, cmp.ours.unclosed_wedges
+    );
+    println!(
+        "{:<28} {:>22} {:>22}",
         "Notes (incl. chord tones)", cmp.baseline.notes, cmp.ours.notes
     );
     println!(
@@ -382,4 +472,36 @@ pub fn print_comparison(cmp: &BenchmarkComparison) {
         "{:<28} {:>22} {:>22}",
         "Slurs", cmp.baseline.slurs, cmp.ours.slurs
     );
+}
+
+fn expected_note_ticks(
+    divisions: i64,
+    note_type: &str,
+    dots: u32,
+    actual: Option<i64>,
+    normal: Option<i64>,
+) -> Option<i64> {
+    let whole = divisions * 4;
+    let base = match note_type {
+        "whole" => whole,
+        "half" => whole / 2,
+        "quarter" => whole / 4,
+        "eighth" => whole / 8,
+        "16th" => whole / 16,
+        "32nd" => whole / 32,
+        "64th" => whole / 64,
+        _ => return None,
+    };
+    let mut ticks = match dots {
+        0 => base,
+        1 => base * 3 / 2,
+        2 => base * 7 / 4,
+        _ => base * 15 / 8,
+    };
+    if let (Some(a), Some(n)) = (actual, normal) {
+        if a > 0 && n > 0 {
+            ticks = (ticks * n + a / 2) / a;
+        }
+    }
+    Some(ticks)
 }

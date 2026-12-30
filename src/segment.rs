@@ -22,6 +22,9 @@ pub struct MeasureBox {
 pub struct DetectedSystem {
     pub index: usize,
     pub staves: Vec<DetectedStaff>,
+    /// Canonical vertical staff slot index (0..expected_staves) for each entry in `staves`.
+    /// Prevents a missed staff on one system from shifting instrument assignments across pages!
+    pub staff_slots: Vec<usize>,
     pub x_left: usize,
     pub x_right: usize,
     pub y_top: f32,
@@ -72,11 +75,116 @@ pub fn segment_systems(img: &BinaryImage, staves: Vec<DetectedStaff>) -> Vec<Det
         groups.push(cur);
     }
 
-    groups
+    let mut systems: Vec<DetectedSystem> = groups
         .into_iter()
         .enumerate()
         .map(|(sys_idx, sys_staves)| build_system(img, sys_idx, sys_staves))
-        .collect()
+        .collect();
+    align_system_staff_slots(&mut systems);
+    systems
+}
+
+/// Aligns partial systems (where a faint/damaged staff was missed) onto the canonical vertical
+/// slot indices of the page's full systems via interline-scale + vertical-gap monotonic DP.
+fn align_system_staff_slots(systems: &mut [DetectedSystem]) {
+    let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for s in systems.iter() {
+        *counts.entry(s.staves.len()).or_insert(0) += 1;
+    }
+    let Some((&expected_n, _)) = counts
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)))
+    else {
+        return;
+    };
+    if expected_n <= 1 || systems.iter().all(|s| s.staves.len() == expected_n) {
+        return;
+    }
+
+    // Build reference interline & vertical top-to-top gaps (in units of ref_sp[0]) across full systems.
+    let mut ref_sp = vec![0.0f32; expected_n];
+    let mut ref_y_sp = vec![0.0f32; expected_n];
+    let mut full_cnt = 0.0f32;
+    for s in systems.iter().filter(|s| s.staves.len() == expected_n) {
+        let base_y = s.staves[0].y_top();
+        let unit_sp = s.staves[0].interline.max(1.0);
+        for (i, st) in s.staves.iter().enumerate() {
+            ref_sp[i] += st.interline;
+            ref_y_sp[i] += (st.y_top() - base_y) / unit_sp;
+        }
+        full_cnt += 1.0;
+    }
+    if full_cnt == 0.0 {
+        return;
+    }
+    for i in 0..expected_n {
+        ref_sp[i] /= full_cnt;
+        ref_y_sp[i] /= full_cnt;
+    }
+    let ref_unit_sp = ref_sp[0].max(1.0);
+
+    for sys in systems.iter_mut() {
+        let m = sys.staves.len();
+        if m == expected_n {
+            sys.staff_slots = (0..m).collect();
+            continue;
+        }
+        if m > expected_n || m == 0 {
+            sys.staff_slots = (0..m).collect();
+            continue;
+        }
+        // Monotonic DP mapping detected staff i -> canonical slot j (0 <= i < m, i <= j < expected_n)
+        let inf = f32::INFINITY;
+        let mut dp = vec![vec![inf; expected_n]; m];
+        let mut prev = vec![vec![0usize; expected_n]; m];
+        let scale_cost = |i: usize, j: usize| -> f32 {
+            let r = sys.staves[i].interline / ref_sp[j].max(1.0);
+            let sc = (r.ln().abs()) * 4.0;
+            let brace_pen = if j + 1 < expected_n && ref_sp[j] > ref_sp[0] * 1.2 {
+                if sys.staves[i].brace_to_next { -0.5 } else { 0.0 }
+            } else {
+                0.0
+            };
+            sc + brace_pen
+        };
+        let gap_cost = |i_prev: usize, i_cur: usize, j_prev: usize, j_cur: usize| -> f32 {
+            // Invariant to missing top or bottom staff: normalize by reference top-staff interline.
+            let obs_dy_sp = (sys.staves[i_cur].y_top() - sys.staves[i_prev].y_top()) / ref_unit_sp;
+            let ref_dy_sp = (ref_y_sp[j_cur] - ref_y_sp[j_prev]).max(1.0);
+            ((obs_dy_sp - ref_dy_sp).abs() / ref_dy_sp) * 3.0
+        };
+
+        for j in 0..expected_n {
+            dp[0][j] = scale_cost(0, j);
+        }
+        for i in 1..m {
+            for j in i..expected_n {
+                let mut best = inf;
+                let mut best_p = i - 1;
+                for pj in (i - 1)..j {
+                    let cand = dp[i - 1][pj] + scale_cost(i, j) + gap_cost(i - 1, i, pj, j);
+                    if cand < best {
+                        best = cand;
+                        best_p = pj;
+                    }
+                }
+                dp[i][j] = best;
+                prev[i][j] = best_p;
+            }
+        }
+        let (mut end_j, _) = (m - 1..expected_n)
+            .map(|j| (j, dp[m - 1][j]))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((m - 1, 0.0));
+        let mut slots = vec![0usize; m];
+        for i in (0..m).rev() {
+            slots[i] = end_j;
+            if i > 0 {
+                end_j = prev[i][end_j];
+            }
+        }
+        sys.staff_slots = slots;
+    }
 }
 
 /// Checks if a continuous vertical connecting barline spans the gap between two consecutive staves
@@ -129,9 +237,11 @@ fn build_system(img: &BinaryImage, sys_idx: usize, mut sys_staves: Vec<DetectedS
     }
     let measures = barlines_to_measures(&barlines, x_left as i32, x_right as i32, &sys_staves);
 
+    let staff_slots = (0..sys_staves.len()).collect();
     DetectedSystem {
         index: sys_idx,
         staves: sys_staves,
+        staff_slots,
         x_left,
         x_right,
         y_top,
@@ -151,11 +261,11 @@ fn detect_system_braces(img: &BinaryImage, staves: &mut [DetectedStaff], bar0_x:
     for i in 0..staves.len() - 1 {
         let gap = staves[i + 1].y_top() - staves[i].y_bottom();
         let max_sp = staves[i].interline.max(staves[i + 1].interline).max(8.0);
-        if gap < max_sp * 1.5 || gap > max_sp * 9.5 {
+        if gap < max_sp * 1.5 || gap > max_sp * 11.5 {
             continue;
         }
         let x_end = (bar0_x - 3).max(0) as usize;
-        let x_start = x_end.saturating_sub((max_sp * 2.5).round() as usize);
+        let x_start = x_end.saturating_sub((max_sp * 3.2).round() as usize);
         if x_end <= x_start + 5 {
             continue;
         }
@@ -182,7 +292,7 @@ fn detect_system_braces(img: &BinaryImage, staves: &mut [DetectedStaff], bar0_x:
             left_xs.push(found);
         }
         let cov = covered as f32 / total_h as f32;
-        if cov < 0.78 {
+        if cov < 0.68 {
             continue;
         }
         // Check left-edge horizontal spread: a straight bracket `[` is flat (< 2 px spread),
@@ -213,7 +323,7 @@ fn detect_system_braces(img: &BinaryImage, staves: &mut [DetectedStaff], bar0_x:
         ) {
             let tip_avg = 0.5 * (x_t + x_b);
             let belly_avg = 0.5 * (x_ub + x_lb);
-            if (tip_avg - belly_avg >= 2.0 && spread >= 3.5) || (cov >= 0.88 && spread >= 4.0) {
+            if (tip_avg - belly_avg >= 1.8 && spread >= 3.5) || (cov >= 0.85 && spread >= 4.0) {
                 staves[i].brace_to_next = true;
             }
         }
@@ -310,7 +420,39 @@ fn detect_system_barlines(
         };
         let gap_ok = n_staves == 1 || total_gaps == 0 || any_gap_full;
 
-        if enough_staves && gap_ok && cov_arr[offset] >= 0.86 {
+        // Single-staff systems (e.g. solo cello suites): reject tall stems attached to noteheads
+        // by verifying neither immediate side carries dense vertical ink outside staff lines.
+        let single_isolated = if n_staves == 1 {
+            let st = &staves[0];
+            let y0 = st.line_y_at(0, x as f32).round().max(0.0) as usize;
+            let y1 = st
+                .line_y_at(4, x as f32)
+                .round()
+                .min((img.height - 1) as f32) as usize;
+            let side_pad = (st.interline * 0.45).round().max(3.0) as i32;
+            let mut left_ink = 0usize;
+            let mut right_ink = 0usize;
+            let mut checked = 0usize;
+            for y in y0..=y1 {
+                let on_line = (0..5).any(|li| (y as f32 - st.line_y_at(li, x as f32)).abs() <= 2.0);
+                if on_line {
+                    continue;
+                }
+                checked += 1;
+                if (3..=side_pad).any(|dx| img.get_clamped(x as i32 - dx, y as i32) != 0) {
+                    left_ink += 1;
+                }
+                if (3..=side_pad).any(|dx| img.get_clamped(x as i32 + dx, y as i32) != 0) {
+                    right_ink += 1;
+                }
+            }
+            let max_side = left_ink.max(right_ink) as f32 / checked.max(1) as f32;
+            max_side < 0.28
+        } else {
+            true
+        };
+
+        if enough_staves && gap_ok && single_isolated && cov_arr[offset] >= 0.86 {
             is_bar_col[offset] = true;
         }
     }
@@ -458,5 +600,61 @@ mod tests {
         let systems = segment_systems(&img, staves);
         assert_eq!(systems.len(), 1);
         assert_eq!(systems[0].measures.len(), 4);
+    }
+
+    #[test]
+    fn aligns_missing_top_staff_without_shifting_instruments() {
+        let mk_staff = |idx: usize, top: f32, sp: f32| DetectedStaff {
+            index: idx,
+            line_ys: [vec![top], vec![top + sp], vec![top + 2.0 * sp], vec![top + 3.0 * sp], vec![top + 4.0 * sp]],
+            strip_xs: vec![500.0],
+            median_ys: [top, top + sp, top + 2.0 * sp, top + 3.0 * sp, top + 4.0 * sp],
+            interline: sp,
+            line_thickness: 1.5,
+            x_left: 100,
+            x_right: 1100,
+            brace_to_next: idx == 3,
+        };
+        let full_staves = vec![
+            mk_staff(0, 50.0, 13.0),
+            mk_staff(1, 140.0, 13.0),
+            mk_staff(2, 230.0, 13.0),
+            mk_staff(3, 340.0, 18.0),
+            mk_staff(4, 460.0, 18.0),
+        ];
+        // Second system is missing slot 0 (Violin)!
+        let partial_staves = vec![
+            mk_staff(0, 740.0, 13.0),
+            mk_staff(1, 830.0, 13.0),
+            mk_staff(2, 940.0, 18.0),
+            mk_staff(3, 1060.0, 18.0),
+        ];
+        let mut systems = vec![
+            DetectedSystem {
+                index: 0,
+                staff_slots: (0..5).collect(),
+                y_top: 50.0,
+                y_bottom: 532.0,
+                staves: full_staves,
+                x_left: 100,
+                x_right: 1100,
+                barlines: vec![],
+                measures: vec![],
+            },
+            DetectedSystem {
+                index: 1,
+                staff_slots: (0..4).collect(),
+                y_top: 740.0,
+                y_bottom: 1132.0,
+                staves: partial_staves,
+                x_left: 100,
+                x_right: 1100,
+                barlines: vec![],
+                measures: vec![],
+            },
+        ];
+        align_system_staff_slots(&mut systems);
+        assert_eq!(systems[0].staff_slots, vec![0, 1, 2, 3, 4]);
+        assert_eq!(systems[1].staff_slots, vec![1, 2, 3, 4]);
     }
 }

@@ -82,18 +82,25 @@ flowchart LR
    - Emits valid MusicXML `4.0.3` (`score-partwise`) as uncompressed `.musicxml` and compressed `.mxl` ZIP (`META-INF/container.xml`).
    - Built-in `--benchmark-against` compares `faster-audiveris` output directly against Audiveris 5.11.0 `.mxl` (wall time, speedup, stage breakdown, parts, measures, staves, measure-duration validity %, voice-excess count, symbols).
 
-## 3. Roadmap Beyond v0.1
+## 3. Roadmap — v0.3 & Beyond (ML-Backed Engine)
 
-- **Phase 2 — High-accuracy glyph & symbol classifier (ONNX / `ort` + optional GPU `wgpu`)**
-  - Train a compact CNN/CRNN patch classifier on MUSCIMA++ / DeepScoresV2 / OpenOMR / synthetic LilyPond+MuseScore fonts (rendered with Breitkopf-style degradation: skew, ink bleed, 1-bit CCITT noise).
-  - Run batched GPU inference on the RTX 4060 via `ort` (CUDA/TensorRT EP) or `burn`/`wgpu`, targeting **>98% pitch & rhythm F1** on dense romantic piano figuration (16th/32nd runs, cross-staff beams, tuplets, nested voices).
-- **Phase 3 — GPU image kernels (`wgpu`)**
-  - Offload Sauvola integral/box filtering, Radon deskew, and morphological distance transforms to `wgpu` compute shaders for large 50–500 page orchestral scores.
-- **Phase 4 — Full cross-page score tracking & OCR headers**
-  - Optional lightweight OCR (e.g. `ocrs` pure-Rust ONNX text recognition) for printed instrument names, tempo markings (`Andante.`, `Allegro`), and rehearsal letters — replacing empty Tesseract configs.
-  - Global measure-number reconciliation across page turns, multi-measure rests, and repeats/voltas.
-- **Phase 5 — End-to-end evaluation harness**
-  - Automated CER/SER/pitch-F1/rhythm-F1 evaluation against ground-truth MusicXML corpora (e.g., Schubert D.667, Beethoven quartets, Bach keyboard).
+Completed in **v0.2.0** (classical CPU engine):
+- Top-edge `step_y=1` deskew eliminating Moiré aliasing (`-0.150°..-0.350°` across D.667 p.17–26).
+- 5-strip staff detection with single-peak-per-strip consensus, best-window scoring, missing interior line interpolation, center-out parallel tracking (**200/200 staves** on p.17–26), and monotonic DP `staff_slots` alignment.
+- Beam-zone & merged double-beam exclusion, canonical-side + harmonic-second noteheads, tilted/upright ellipse matching, dot dedup/staff-line filtering, italic `tr` calibration, opening-header inline `G2` clef detection (catching **Piano LH m.1 `B+T*`**).
+- Exact-duration DP quantization (`0` duration/type mismatches), legal rest decomposition, multi-level beaming (`number="1..3"` + hooks), mid-measure inline clef placement, closed hairpin wedges (`0` unclosed wedges), paired `<tuplet>` notations, and `scripts/eval_omr.py` against MusicNet 1727 (`0.672` exact-MIDI F1, `0.706` pitch-class F1, `0.239 s` / `280.1×` speedup vs Audiveris).
+
+**v0.3 — High-accuracy ML glyph & symbol classifier (ONNX / `ort` + optional GPU `wgpu`):**
+- Train a compact CNN/CRNN patch classifier on MUSCIMA++ / DeepScoresV2 / OpenOMR / synthetic LilyPond+MuseScore fonts (rendered with Breitkopf-style degradation: skew, ink bleed, 1-bit CCITT noise).
+- Run batched GPU inference on the RTX 4060 via `ort` (CUDA/TensorRT EP) or `burn`/`wgpu`, targeting **>0.85 exact-MIDI F1** (surpassing Audiveris `0.724`) on dense romantic piano figuration (16th/32nd runs, cross-staff beams, tuplets, nested voices, chords).
+
+**v0.4 — GPU image kernels (`wgpu`) & full cross-page OCR:**
+- Offload Sauvola integral/box filtering, Radon deskew, and morphological distance transforms to `wgpu` compute shaders for large 50–500 page orchestral scores.
+- Lightweight OCR (e.g. `ocrs` pure-Rust ONNX text recognition) for printed instrument names, tempo markings (`Andante.`, `Allegro`), and rehearsal letters.
+- Global measure-number reconciliation across page turns, multi-measure rests, and repeats/voltas.
+
+**v0.5 — Expanded multi-corpus evaluation harness:**
+- Extend `scripts/eval_omr.py` across `musicnet_1727..1730`, Beethoven quartets, and Bach keyboard scores.
 
 ## 4. Verification Criteria
 

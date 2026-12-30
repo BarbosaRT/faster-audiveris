@@ -24,7 +24,7 @@ pub fn render_musicxml(score: &Score) -> String {
     let _ = writeln!(xml, "  <work><work-title>{}</work-title></work>", xml_escape(&score.title));
     xml.push_str("  <identification>\n");
     xml.push_str("    <encoding>\n");
-    xml.push_str("      <software>faster-audiveris 0.1.0</software>\n");
+    let _ = writeln!(xml, "      <software>faster-audiveris {}</software>", env!("CARGO_PKG_VERSION"));
     xml.push_str("    </encoding>\n");
     xml.push_str("  </identification>\n");
 
@@ -139,6 +139,20 @@ pub fn render_musicxml(score: &Score) -> String {
                     );
                 }
                 for n in &voice.notes {
+                    // Emit mid-measure inline clef change right before the first note affected by it!
+                    if let Some(inline_clef) = n.clef_before {
+                        let (sign, line) = inline_clef.sign_line();
+                        xml.push_str("      <attributes>\n");
+                        if part.staves > 1 {
+                            let _ = writeln!(xml, "        <clef number=\"{}\">", n.staff);
+                        } else {
+                            xml.push_str("        <clef>\n");
+                        }
+                        let _ = writeln!(xml, "          <sign>{sign}</sign>");
+                        let _ = writeln!(xml, "          <line>{line}</line>");
+                        xml.push_str("        </clef>\n");
+                        xml.push_str("      </attributes>\n");
+                    }
                     xml.push_str("      <note>\n");
                     if n.is_chord_member {
                         xml.push_str("        <chord/>\n");
@@ -183,15 +197,37 @@ pub fn render_musicxml(score: &Score) -> String {
                     if part.staves > 1 {
                         let _ = writeln!(xml, "        <staff>{}</staff>", n.staff);
                     }
-                    if n.beam_begin {
+                    if !n.beam_states.is_empty() {
+                        for (bi, bst) in n.beam_states.iter().enumerate() {
+                            let _ = writeln!(
+                                xml,
+                                "        <beam number=\"{}\">{}</beam>",
+                                bi + 1,
+                                bst.xml_name()
+                            );
+                        }
+                    } else if n.beam_begin {
                         xml.push_str("        <beam number=\"1\">begin</beam>\n");
                     } else if n.beam_continue {
                         xml.push_str("        <beam number=\"1\">continue</beam>\n");
                     } else if n.beam_end {
                         xml.push_str("        <beam number=\"1\">end</beam>\n");
                     }
-                    if n.trill || n.staccato || n.accent || n.slur_start || n.slur_stop {
+                    if n.trill
+                        || n.staccato
+                        || n.accent
+                        || n.slur_start
+                        || n.slur_stop
+                        || n.tuplet_start
+                        || n.tuplet_stop
+                    {
                         xml.push_str("        <notations>\n");
+                        if n.tuplet_stop {
+                            xml.push_str("          <tuplet type=\"stop\"/>\n");
+                        }
+                        if n.tuplet_start {
+                            xml.push_str("          <tuplet type=\"start\" bracket=\"yes\"/>\n");
+                        }
                         if n.slur_stop {
                             xml.push_str("          <slur type=\"stop\" number=\"1\"/>\n");
                         }
@@ -215,6 +251,16 @@ pub fn render_musicxml(score: &Score) -> String {
                     }
                     xml.push_str("      </note>\n");
                 }
+            }
+
+            // Close any hairpin wedges started in this measure so none remain dangling.
+            for &(st, _) in &m.wedges {
+                xml.push_str("      <direction placement=\"below\">\n");
+                xml.push_str("        <direction-type><wedge type=\"stop\"/></direction-type>\n");
+                if part.staves > 1 {
+                    let _ = writeln!(xml, "        <staff>{st}</staff>");
+                }
+                xml.push_str("      </direction>\n");
             }
 
             if m.barline_after != BarlineKind::Regular {

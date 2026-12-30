@@ -94,7 +94,7 @@ fn main() -> Result<()> {
             .join(", ")
     );
     println!(
-        "  Symbols: {} noteheads ({} chords), {} rests, {} clefs ({} inline), {} key changes, {} beams, {} accidentals, {} dots, {} trills, {} dynamics, {} wedges, {} slurs, {} articulations, {} repaired measures",
+        "  Symbols: {} noteheads ({} chords), {} rests, {} clefs ({} inline), {} key changes, {} beams, {} accidentals, {} dots (raw {} / xml {}), {} trills (raw {} / xml {}), {} dynamics, {} wedges, {} slurs, {} articulations, {} repaired measures",
         s.noteheads,
         s.chords,
         s.rests,
@@ -103,8 +103,12 @@ fn main() -> Result<()> {
         s.key_changes,
         s.beams,
         s.accidentals,
+        s.emitted_dots,
         s.dots,
+        s.emitted_dots,
+        s.emitted_trills,
         s.trills,
+        s.emitted_trills,
         s.dynamics,
         s.wedges,
         s.slurs,

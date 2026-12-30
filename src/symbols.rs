@@ -237,12 +237,22 @@ pub fn recognize_measure(
         }
     }
 
-    // 2. Detect stems FIRST inside [active_music_x0 .. mx1] so we can distinguish inline cue clefs
-    //    (e.g., Piano LH m.1 small treble clef right after 3/4!) from stemmed note chords!
-    let stems = detect_stems(nostaff, staff, active_music_x0, mx1, sp, &excluded_boxes);
+    // 2. Detect stems FIRST inside [active_music_x0 .. mx1, ry0 .. ry1] (clamped to mid-gap so
+    //    adjacent staves' stems/beams never bleed across!).
+    let stems = detect_stems(nostaff, staff, active_music_x0, mx1, ry0, ry1, sp, &excluded_boxes);
 
-    // 3. Detect inline mid-measure clef changes (including small cue treble clef right after time sig!).
-    let inline_clefs = detect_inline_clefs(nostaff, &comps, staff, active_music_x0, mx1, sp, &stems, &excluded_boxes);
+    // 3. Detect inline mid-measure clef changes (including small/touching treble clef right after time sig!).
+    let inline_clefs = detect_inline_clefs(
+        nostaff,
+        &comps,
+        staff,
+        active_music_x0,
+        mx1,
+        sp,
+        &stems,
+        &excluded_boxes,
+        measure.index_in_system == 0,
+    );
     for (ic, bx) in inline_clefs {
         content.clefs.push(ic);
         excluded_boxes.push((bx.x0, bx.y0, bx.x1, bx.y1));
@@ -259,26 +269,21 @@ pub fn recognize_measure(
         })
         .collect();
 
-    // 4. Detect noteheads anchored to stems (filled + hollow, preserving chords & octave doublings!).
+    // 4. Detect noteheads anchored to stems (filled + hollow, beam-zone excluded,
+    //    canonical-side & harmonic-second verified to eliminate stem-tip false chords!).
     let mut noteheads: Vec<RawNotehead> = Vec::new();
     let mut used_head_boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut claimed_dots = vec![false; comps.len()];
 
     for stem in &stems {
-        let mut attached = detect_noteheads_for_stem(nostaff, staff, stem, sp);
+        let top_beams = find_beam_bands_at_end(nostaff, stem, StemDir::Up, sp);
+        let bot_beams = find_beam_bands_at_end(nostaff, stem, StemDir::Down, sp);
+        let (mut attached, stem_dir, beam_left, beam_right) =
+            detect_noteheads_for_stem(nostaff, staff, stem, top_beams, bot_beams, sp);
         if attached.is_empty() {
             continue;
         }
-        // Determine stem direction from vertical position of notehead centroid relative to stem midpoint.
-        let stem_mid = 0.5 * (stem.y_top + stem.y_bot) as f32;
-        let head_mean_y = attached.iter().map(|h| h.y).sum::<f32>() / attached.len() as f32;
-        let stem_dir = if head_mean_y >= stem_mid {
-            StemDir::Up
-        } else {
-            StemDir::Down
-        };
 
-        // Count beams near the stem tip (opposite end from noteheads!)
-        let (beam_left, beam_right) = count_beams_at_stem_tip(nostaff, stem, stem_dir, sp);
         let beams = beam_left.max(beam_right);
         let flags = if beams == 0 {
             count_flags_at_stem_tip(nostaff, stem, stem_dir, sp)
@@ -290,9 +295,11 @@ pub fn recognize_measure(
             h.stem_dir = stem_dir;
             h.stem_x = Some(stem.x);
             h.beam_count = beams;
+            h.beam_left = beam_left;
+            h.beam_right = beam_right;
             h.flag_count = flags;
-            // Detect augmentation dot right of notehead
-            h.dots = count_dots_right(nostaff, &comps, h.x, h.y, sp);
+            // Detect augmentation dot right of notehead (deduplicated & off-staff-line checked)
+            h.dots = count_dots_right(staff, &comps, &mut claimed_dots, h.x, h.y, stem.x, sp);
             // Detect accidental just left of notehead
             h.accidental = detect_accidental_left(nostaff, &comps, staff, h.x, h.y, sp, &excluded_boxes);
             // Detect staccato / accent directly above or below notehead
@@ -312,10 +319,10 @@ pub fn recognize_measure(
     }
 
     // Deduplicate noteheads detected by two nearly-adjacent stems (keep higher confidence).
-    noteheads = dedup_noteheads(noteheads, sp * 0.48);
+    noteheads = dedup_noteheads(noteheads, sp * 0.54);
 
     // 5. Detect standalone whole notes (unstemmed hollow elliptical rings inside staff/ledger zone).
-    let wholes = detect_whole_notes(nostaff, staff, active_music_x0, mx1, sp, &used_head_boxes, &excluded_boxes);
+    let wholes = detect_whole_notes(nostaff, staff, active_music_x0, mx1, sp, &stems, &used_head_boxes, &excluded_boxes);
     noteheads.extend(wholes);
 
     noteheads.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
@@ -390,6 +397,7 @@ fn detect_leading_clef(
     best.map(|(k, b, _)| (k, b))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_inline_clefs(
     img: &BinaryImage,
     comps: &[BBox],
@@ -399,38 +407,190 @@ fn detect_inline_clefs(
     sp: f32,
     stems: &[Stem],
     excluded: &[(usize, usize, usize, usize)],
+    is_opening_measure_of_system: bool,
 ) -> Vec<(ClefChange, BBox)> {
-    let mut found = Vec::new();
-    for c in comps {
-        if c.x0 < x0 || c.x1 > x1 {
-            continue;
-        }
-        if excluded.iter().any(|&(a, b, d, e)| c.overlaps(a, b, d, e)) {
+    let mut found: Vec<(ClefChange, BBox)> = Vec::new();
+    let mut used = vec![false; comps.len()];
+
+    for (i, c) in comps.iter().enumerate() {
+        if used[i] || c.x1 < x0 || c.x0 > x1 {
             continue;
         }
         let h_sp = c.height() as f32 / sp;
         let w_sp = c.width() as f32 / sp;
-        if !(2.1..=7.8).contains(&h_sp) || !(1.2..=3.2).contains(&w_sp) {
-            continue;
+        let overlaps_excluded = excluded.iter().any(|&(a, b, d, e)| c.overlaps(a, b, d, e));
+
+        // First try single intact component strictly inside [x0..x1] and clear of header exclusions.
+        if c.x0 >= x0 && c.x1 <= x1 && !overlaps_excluded && (2.1..=7.8).contains(&h_sp) && (1.2..=3.2).contains(&w_sp) {
+            let overlapping_stems = stems
+                .iter()
+                .filter(|s| s.x >= c.x0 as f32 - sp * 0.3 && s.x <= c.x1 as f32 + sp * 0.3)
+                .count();
+            if let Some((kind, score)) = classify_clef_bbox(img, c, staff, sp, true) {
+                // In opening system headers (right after key/time sig, e.g. D.667 Piano LH m.1 `G2`),
+                // a full-size treble clef can produce 2 vertical curve runs inside `detect_stems`.
+                // Everywhere else, stay strict (`overlapping_stems < 2`) to avoid false hits on chords!
+                let in_opening_header =
+                    is_opening_measure_of_system && (c.x0 as f32) <= (x0 as f32 + sp * 7.5);
+                let stem_ok = overlapping_stems < 2
+                    || (in_opening_header
+                        && kind == ClefKind::Treble
+                        && score >= 0.90
+                        && overlapping_stems <= 3);
+                if stem_ok && score >= 0.72 {
+                    used[i] = true;
+                    found.push((
+                        ClefChange {
+                            x: c.cx().round() as i32,
+                            clef: kind,
+                            is_cue: true,
+                        },
+                        c.clone(),
+                    ));
+                    continue;
+                }
+            }
         }
-        // Reject components that are clearly attached to a beamed chord group (many stems).
-        let overlapping_stems = stems
-            .iter()
-            .filter(|s| s.x >= c.x0 as f32 - sp * 0.3 && s.x <= c.x1 as f32 + sp * 0.3)
-            .count();
-        if overlapping_stems >= 2 {
-            continue;
+
+        // Fallback: merge vertically stacked fragments of a thin cue treble clef split by staff removal.
+        if c.x0 >= x0 && c.x1 <= x1 && !overlaps_excluded && (0.9..=4.8).contains(&h_sp) && (0.5..=2.6).contains(&w_sp) {
+            let mut merged = c.clone();
+            let mut idxs = vec![i];
+            for (j, o) in comps.iter().enumerate().skip(i + 1) {
+                if used[j] || o.x0 < x0 || o.x1 > x1 {
+                    continue;
+                }
+                if o.x0 > merged.x1 + (sp * 0.5) as usize {
+                    break;
+                }
+                if excluded.iter().any(|&(a, b, d, e)| o.overlaps(a, b, d, e)) {
+                    continue;
+                }
+                let x_ov = merged.x0 <= o.x1 + (sp * 0.35) as usize
+                    && o.x0 <= merged.x1 + (sp * 0.35) as usize;
+                let y_gap = if o.y0 > merged.y1 {
+                    o.y0 - merged.y1
+                } else if merged.y0 > o.y1 {
+                    merged.y0 - o.y1
+                } else {
+                    0
+                };
+                if x_ov && y_gap <= (sp * 0.65).round().max(4.0) as usize {
+                    merged.x0 = merged.x0.min(o.x0);
+                    merged.y0 = merged.y0.min(o.y0);
+                    merged.x1 = merged.x1.max(o.x1);
+                    merged.y1 = merged.y1.max(o.y1);
+                    merged.area += o.area;
+                    idxs.push(j);
+                }
+            }
+            if idxs.len() >= 2 && idxs.len() <= 4 {
+                let mh = merged.height() as f32 / sp;
+                let mw = merged.width() as f32 / sp;
+                let overlapping_stems = stems
+                    .iter()
+                    .filter(|s| s.x >= merged.x0 as f32 - sp * 0.3 && s.x <= merged.x1 as f32 + sp * 0.3)
+                    .count();
+                if (4.2..=7.4).contains(&mh) && (1.3..=2.9).contains(&mw) && overlapping_stems < 2 {
+                    if let Some((kind, score)) = classify_clef_bbox(img, &merged, staff, sp, true) {
+                        if kind == ClefKind::Treble && score >= 0.78 {
+                            for k in idxs {
+                                used[k] = true;
+                            }
+                            found.push((
+                                ClefChange {
+                                    x: merged.cx().round() as i32,
+                                    clef: kind,
+                                    is_cue: true,
+                                },
+                                merged,
+                            ));
+                            continue;
+                        }
+                    }
+                }
+            }
         }
-        if let Some((kind, score)) = classify_clef_bbox(img, c, staff, sp, true) {
-            // Require higher confidence for inline cue clefs to avoid false positives on dense chords.
-            if score >= 0.72 {
+
+        // Touching inline treble clef right after opening key/time signature (e.g. D.667 Piano LH m.1
+        // where G2 bridges 1-2 px into the first notehead/slur or 3/4): probe sub-windows strictly.
+        if is_opening_measure_of_system
+            && found.is_empty()
+            && (c.x0 as f32) <= (x0 as f32 + sp * 7.5)
+            && (c.x1 as f32) >= (x0 as f32 + sp * 1.5)
+            && w_sp > 3.2
+            && h_sp >= 5.5
+        {
+            let y_search_lo = (staff.y_top() - sp * 2.4).round().max(c.y0 as f32) as usize;
+            let y_search_hi = (staff.y_bottom() + sp * 2.1).round().min(c.y1 as f32) as usize;
+            let mut best_win: Option<(f32, BBox)> = None;
+            let step_x = (sp * 0.25).round().max(3.0) as usize;
+            let max_wx0 = ((x0 as f32 + sp * 7.5).round() as usize).min(c.x1);
+            let mut wx0 = c.x0.max(x0);
+            while wx0 + (sp * 1.8) as usize <= c.x1 && wx0 <= max_wx0 {
+                let wx1 = (wx0 + (sp * 2.45).round() as usize).min(c.x1);
+                if excluded.iter().any(|&(a, b, d, e)| wx0 <= d && wx1 >= a && y_search_lo <= e && y_search_hi >= b) {
+                    wx0 += step_x;
+                    continue;
+                }
+                // Tightly compute vertical bounds and actual ink count inside [wx0..=wx1].
+                let mut wy0 = y_search_hi;
+                let mut wy1 = y_search_lo;
+                let mut area = 0usize;
+                for y in y_search_lo..=y_search_hi {
+                    let cnt = img.count_ink(wx0, y, wx1 + 1, y + 1);
+                    if cnt > 0 {
+                        wy0 = wy0.min(y);
+                        wy1 = wy1.max(y);
+                        area += cnt;
+                    }
+                }
+                if wy1 > wy0 + 10 && area >= 40 {
+                    let sub = BBox {
+                        x0: wx0,
+                        y0: wy0,
+                        x1: wx1,
+                        y1: wy1,
+                        area,
+                    };
+                    let y_top = staff.line_y_at(0, sub.cx());
+                    let y_bot = staff.line_y_at(4, sub.cx());
+                    let above_sp = (y_top - sub.y0 as f32) / sp;
+                    let below_sp = (sub.y1 as f32 - y_bot) / sp;
+                    let mid_x = sub.x0 + sub.width() / 2;
+                    let mid_col_ink = img.count_ink(
+                        mid_x.saturating_sub(2),
+                        sub.y0,
+                        (mid_x + 3).min(sub.x1 + 1),
+                        sub.y1,
+                    ) as f32
+                        / (5 * sub.height()).max(1) as f32;
+                    let scan_y = (y_bot - sp).round().clamp(sub.y0 as f32, sub.y1 as f32) as usize;
+                    let transitions = count_row_transitions(img, scan_y, sub.x0, sub.x1);
+                    if (0.85..=2.5).contains(&above_sp)
+                        && (0.65..=2.2).contains(&below_sp)
+                        && mid_col_ink >= 0.38
+                        && transitions >= 3
+                        && (0.24..=0.48).contains(&sub.fill())
+                    {
+                        if let Some((ClefKind::Treble, sc)) = classify_clef_bbox(img, &sub, staff, sp, true) {
+                            let rank = sc + mid_col_ink * 0.25;
+                            if sc >= 0.90 && best_win.as_ref().map(|b| rank > b.0).unwrap_or(true) {
+                                best_win = Some((rank, sub));
+                            }
+                        }
+                    }
+                }
+                wx0 += step_x;
+            }
+            if let Some((_, sub)) = best_win {
                 found.push((
                     ClefChange {
-                        x: c.cx().round() as i32,
-                        clef: kind,
+                        x: sub.cx().round() as i32,
+                        clef: ClefKind::Treble,
                         is_cue: true,
                     },
-                    c.clone(),
+                    sub,
                 ));
             }
         }
@@ -528,7 +688,7 @@ fn classify_clef_bbox(
         return Some((ClefKind::Tenor, 0.80));
     }
 
-    // Bass clef (F4): starts near line 5, stops well above line 1 (below_sp <= -0.4),
+    // Bass clef (F4): starts near line 5, stops above line 1 (allowing slight tail overhang),
     // rounded heavy top-left bulb + curve downward, often with 2 colon dots just right!
     if h_sp >= 2.15
         && h_sp <= 4.0
@@ -536,7 +696,7 @@ fn classify_clef_bbox(
         && w_sp <= 3.4
         && above_sp >= -0.6
         && above_sp <= 0.65
-        && below_sp <= -0.35
+        && below_sp <= -0.22
         && below_sp >= -1.8
         && fill >= 0.22
         && fill <= 0.56
@@ -808,14 +968,17 @@ fn detect_stems(
     staff: &DetectedStaff,
     x0: usize,
     x1: usize,
+    ry0: usize,
+    ry1: usize,
     sp: f32,
     excluded: &[(usize, usize, usize, usize)],
 ) -> Vec<Stem> {
     let min_len = (sp * 2.05).round().max(12.0) as usize;
     let max_len = (sp * 11.5).round().max(60.0) as usize;
-    let y_lo_scan = (staff.y_top() - sp * 3.8).round().max(0.0) as usize;
+    let y_lo_scan = (staff.y_top() - sp * 3.8).round().max(ry0 as f32).max(0.0) as usize;
     let y_hi_scan = (staff.y_bottom() + sp * 3.8)
         .round()
+        .min(ry1.saturating_sub(1) as f32)
         .min((img.height - 1) as f32) as usize;
 
     // Collect vertical ink runs per column
@@ -895,108 +1058,346 @@ fn detect_stems(
         .collect()
 }
 
+/// Beam bands detected on the left/right side of one stem end.
+#[derive(Debug, Clone, Copy, Default)]
+struct StemEndBeams {
+    left: u8,
+    right: u8,
+    y_lo: Option<usize>,
+    y_hi: Option<usize>,
+}
+
+impl StemEndBeams {
+    fn max(self) -> u8 {
+        self.left.max(self.right)
+    }
+    fn contains_y(&self, y: f32, pad: f32) -> bool {
+        match (self.y_lo, self.y_hi) {
+            (Some(lo), Some(hi)) => y >= lo as f32 - pad && y <= hi as f32 + pad,
+            _ => false,
+        }
+    }
+}
+
 /// Detect filled AND hollow elliptical noteheads attached to a stem (handles single notes,
-/// seconds, stacked chords, and octave doublings!).
+/// seconds, stacked chords, and octave doublings) while excluding stem-tip beam bands and
+/// enforcing engraving side rules (canonical side + opposite side only for harmonic seconds).
 fn detect_noteheads_for_stem(
     img: &BinaryImage,
     staff: &DetectedStaff,
     stem: &Stem,
+    top_beams: StemEndBeams,
+    bot_beams: StemEndBeams,
     sp: f32,
-) -> Vec<RawNotehead> {
+) -> (Vec<RawNotehead>, StemDir, u8, u8) {
     let rx = (sp * 0.58).max(4.0);
-    let ry = (sp * 0.43).max(3.0);
+    let ry = (sp * 0.42).max(3.0);
     let dx_left = -(sp * 0.62);
     let dx_right = sp * 0.62;
 
-    let mut cands: Vec<RawNotehead> = Vec::new();
     let y_start = stem.y_top.saturating_sub((sp * 0.35) as usize);
     let y_end = (stem.y_bot + (sp * 0.35) as usize).min(img.height.saturating_sub(1));
+    let beam_pad = sp * 0.55;
 
-    // Step along both sides of the stem in 1-px vertical increments with strict oval validation.
-    for &dx in &[dx_left, dx_right] {
+    let scan_side = |dx: f32| -> Vec<RawNotehead> {
         let cx = stem.x + dx;
         if cx < rx || cx + rx >= img.width as f32 {
-            continue;
+            return Vec::new();
         }
-        let mut best_scores: Vec<(f32, f32, bool)> = Vec::new(); // (y, score, hollow)
+        let mut best_scores: Vec<(f32, f32, bool)> = Vec::new();
         for y in y_start..=y_end {
             let cy = y as f32;
-            // Skip regions right inside the stem's tip zone if there's a thick beam band running across both sides.
-            let (fill_all, fill_inner, fill_ring) = sample_ellipse_fill(img, cx, cy, rx, ry);
-            if fill_all >= 0.68 && fill_inner >= 0.76 {
-                // Reject horizontal beams (which remain dark well past 1.5*rx on BOTH left and right).
-                let left_ext = sample_ellipse_fill(img, cx - rx * 1.45, cy, rx * 0.55, ry * 0.45).0;
-                let right_ext = sample_ellipse_fill(img, cx + rx * 1.45, cy, rx * 0.55, ry * 0.45).0;
-                // Require vertical contrast: genuine notehead oval is bounded above OR below by paper.
-                let above_fill = sample_ellipse_fill(img, cx, (cy - ry * 1.55).max(0.0), rx * 0.65, ry * 0.35).0;
-                let below_fill = sample_ellipse_fill(img, cx, (cy + ry * 1.55).min(img.height as f32 - 1.0), rx * 0.65, ry * 0.35).0;
-                if !(left_ext > 0.48 && right_ext > 0.48) && (above_fill < 0.50 || below_fill < 0.50) {
-                    best_scores.push((cy, fill_all + 0.35 * fill_inner, false));
-                }
-            } else if fill_ring >= 0.54 && fill_inner <= 0.22 && fill_all <= 0.56 {
-                // Strict hollow half notehead: bright center + ink in ALL four perimeter quadrants!
-                let x_i = cx.round() as usize;
-                let y_i = cy.round() as usize;
-                let rx_i = (rx * 0.55).round().max(2.0) as usize;
-                let ry_i = (ry * 0.85).round().max(2.0) as usize;
-                let top_wall = img.count_ink(x_i.saturating_sub(rx_i), y_i.saturating_sub(ry_i + 2), (x_i + rx_i).min(img.width), y_i.saturating_sub(1));
-                let bot_wall = img.count_ink(x_i.saturating_sub(rx_i), (y_i + 1).min(img.height), (x_i + rx_i).min(img.width), (y_i + ry_i + 2).min(img.height));
-                let l_wall = img.count_ink((cx - rx * 1.15).max(0.0) as usize, y_i.saturating_sub(2), (cx - rx * 0.35).max(0.0) as usize, (y_i + 3).min(img.height));
-                let r_wall = img.count_ink((cx + rx * 0.35).max(0.0) as usize, y_i.saturating_sub(2), (cx + rx * 1.15).min(img.width as f32) as usize, (y_i + 3).min(img.height));
-                if top_wall >= 3 && bot_wall >= 3 && l_wall >= 2 && r_wall >= 2 {
-                    best_scores.push((cy, fill_ring * 1.05 + (0.25 - fill_inner), true));
+            // Reject candidates sitting right on a detected beam band at either end of this stem.
+            if top_beams.max() > 0 && top_beams.contains_y(cy, beam_pad) {
+                continue;
+            }
+            if bot_beams.max() > 0 && bot_beams.contains_y(cy, beam_pad) {
+                continue;
+            }
+            if let Some(sc) = score_filled_notehead(img, cx, cy, rx, ry, sp) {
+                best_scores.push((cy, sc, false));
+            } else {
+                let (fill_all, fill_inner, fill_ring) = sample_ellipse_fill(img, cx, cy, rx, ry);
+                if fill_ring >= 0.54 && fill_inner <= 0.22 && fill_all <= 0.56 {
+                    // Strict hollow half notehead: bright center + ink in ALL four perimeter quadrants!
+                    let x_i = cx.round() as usize;
+                    let y_i = cy.round() as usize;
+                    let rx_i = (rx * 0.55).round().max(2.0) as usize;
+                    let ry_i = (ry * 0.85).round().max(2.0) as usize;
+                    let top_wall = img.count_ink(
+                        x_i.saturating_sub(rx_i),
+                        y_i.saturating_sub(ry_i + 2),
+                        (x_i + rx_i).min(img.width),
+                        y_i.saturating_sub(1),
+                    );
+                    let bot_wall = img.count_ink(
+                        x_i.saturating_sub(rx_i),
+                        (y_i + 1).min(img.height),
+                        (x_i + rx_i).min(img.width),
+                        (y_i + ry_i + 2).min(img.height),
+                    );
+                    let l_wall = img.count_ink(
+                        (cx - rx * 1.15).max(0.0) as usize,
+                        y_i.saturating_sub(2),
+                        (cx - rx * 0.35).max(0.0) as usize,
+                        (y_i + 3).min(img.height),
+                    );
+                    let r_wall = img.count_ink(
+                        (cx + rx * 0.35).max(0.0) as usize,
+                        y_i.saturating_sub(2),
+                        (cx + rx * 1.15).min(img.width as f32) as usize,
+                        (y_i + 3).min(img.height),
+                    );
+                    if top_wall >= 3 && bot_wall >= 3 && l_wall >= 2 && r_wall >= 2 {
+                        best_scores.push((cy, fill_ring * 1.05 + (0.25 - fill_inner), true));
+                    }
                 }
             }
         }
 
-        // Non-maximum suppression along y (keep peaks separated by >= 0.62 * sp)
+        // Non-maximum suppression along y: same-side chord tones are at least a 3rd apart (~1.0*sp);
+        // seconds (0.5*sp) sit on opposite sides of the stem and are handled separately.
         best_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let min_sep = sp * 0.62;
-        let mut kept: Vec<(f32, f32, bool)> = Vec::new();
+        let min_sep = sp * 0.88;
+        let mut kept: Vec<RawNotehead> = Vec::new();
         for (cy, sc, hollow) in best_scores {
-            if kept.iter().all(|&(ky, _, _)| (cy - ky).abs() >= min_sep) {
-                kept.push((cy, sc, hollow));
+            if kept.iter().all(|k| (cy - k.y).abs() >= min_sep) {
+                let step = staff.y_to_staff_step(cx, cy);
+                if (-9..=18).contains(&step) {
+                    kept.push(RawNotehead {
+                        x: cx,
+                        y: cy,
+                        staff_step: step,
+                        hollow,
+                        whole_like: false,
+                        dots: 0,
+                        accidental: None,
+                        stem_dir: StemDir::None,
+                        stem_x: Some(stem.x),
+                        beam_count: 0,
+                        beam_left: 0,
+                        beam_right: 0,
+                        flag_count: 0,
+                        has_staccato: false,
+                        has_accent: false,
+                        confidence: sc.min(1.0),
+                    });
+                }
             }
         }
+        kept
+    };
 
-        for (cy, sc, hollow) in kept {
-            let step = staff.y_to_staff_step(cx, cy);
-            // Keep reasonable musical range (up to 4 ledger lines above/below staff)
-            if (-9..=18).contains(&step) {
-                cands.push(RawNotehead {
-                    x: cx,
-                    y: cy,
-                    staff_step: step,
-                    hollow,
-                    whole_like: false,
-                    dots: 0,
-                    accidental: None,
-                    stem_dir: StemDir::None,
-                    stem_x: Some(stem.x),
-                    beam_count: 0,
-                    flag_count: 0,
-                    has_staccato: false,
-                    has_accent: false,
-                    confidence: sc.min(1.0),
-                });
+    let left_heads = scan_side(dx_left);
+    let right_heads = scan_side(dx_right);
+    if left_heads.is_empty() && right_heads.is_empty() {
+        return (Vec::new(), StemDir::None, 0, 0);
+    }
+
+    // Decide stem direction strongly from beams first; otherwise from notehead side & vertical offset.
+    let stem_mid = 0.5 * (stem.y_top + stem.y_bot) as f32;
+    let stem_dir = if top_beams.max() > 0 && bot_beams.max() == 0 {
+        StemDir::Up
+    } else if bot_beams.max() > 0 && top_beams.max() == 0 {
+        StemDir::Down
+    } else if !left_heads.is_empty() && right_heads.is_empty() {
+        StemDir::Up
+    } else if !right_heads.is_empty() && left_heads.is_empty() {
+        StemDir::Down
+    } else {
+        let l_mean_y = left_heads.iter().map(|h| h.y).sum::<f32>() / left_heads.len() as f32;
+        let r_mean_y = right_heads.iter().map(|h| h.y).sum::<f32>() / right_heads.len() as f32;
+        let l_score = left_heads.iter().map(|h| h.confidence).sum::<f32>()
+            + if l_mean_y >= stem_mid { 0.35 } else { 0.0 };
+        let r_score = right_heads.iter().map(|h| h.confidence).sum::<f32>()
+            + if r_mean_y < stem_mid { 0.35 } else { 0.0 };
+        if l_score >= r_score {
+            StemDir::Up
+        } else {
+            StemDir::Down
+        }
+    };
+
+    let (beam_left, beam_right) = match stem_dir {
+        StemDir::Up => (top_beams.left, top_beams.right),
+        StemDir::Down => (bot_beams.left, bot_beams.right),
+        StemDir::None => (0, 0),
+    };
+
+    // Engraving rule: all chord tones sit on the canonical side of the stem
+    // (left for stem-up, right for stem-down), EXCEPT harmonic seconds adjacent to a canonical head!
+    let (canonical, opposite) = match stem_dir {
+        StemDir::Up => (left_heads, right_heads),
+        StemDir::Down => (right_heads, left_heads),
+        StemDir::None => (left_heads, right_heads),
+    };
+
+    let mut final_heads: Vec<RawNotehead> = if canonical.is_empty() {
+        // Fallback when only the non-canonical side matched (rare displaced head)
+        opposite
+    } else {
+        let mut kept = canonical;
+        for oh in opposite {
+            // Keep opposite-side head ONLY if it forms a harmonic second with a canonical head!
+            let is_second = kept.iter().any(|ch| {
+                let dy = (oh.y - ch.y).abs();
+                dy >= sp * 0.34 && dy <= sp * 0.72
+            });
+            if is_second {
+                kept.push(oh);
             }
+        }
+        kept
+    };
+
+    // Guard against stray tip-zone noise on beamed stems: a notehead must sit away from the tip half
+    // when beams are present (within lower 65% for stem-up, upper 65% for stem-down), and secondary
+    // chord tones on beamed stems require stronger oval fill (rejects accidental/hook intersections).
+    if beam_left.max(beam_right) > 0 && final_heads.len() > 1 {
+        let span = (stem.y_bot - stem.y_top) as f32;
+        if span >= sp * 2.5 {
+            final_heads.retain(|h| match stem_dir {
+                StemDir::Up => h.y >= stem.y_top as f32 + span * 0.32,
+                StemDir::Down => h.y <= stem.y_bot as f32 - span * 0.32,
+                StemDir::None => true,
+            });
+        }
+        if final_heads.len() > 1 {
+            let best_conf = final_heads
+                .iter()
+                .map(|h| h.confidence)
+                .fold(0.0f32, f32::max);
+            final_heads.retain(|h| h.hollow || h.confidence >= (best_conf - 0.18).max(0.76));
         }
     }
 
-    // Deduplicate across left/right sides if near the same y (keep best score).
-    cands.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
-    let mut final_heads: Vec<RawNotehead> = Vec::new();
-    for h in cands {
-        // Note: a second interval places one head on left and one on right offset by 1 step (0.5*sp)!
-        // So allow different sides when |dy| >= 0.38*sp, suppress only truly duplicate centers.
-        let dup = final_heads
-            .iter()
-            .any(|k| (k.x - h.x).abs() < sp * 0.8 && (k.y - h.y).abs() < sp * 0.38);
-        if !dup {
-            final_heads.push(h);
+    (final_heads, stem_dir, beam_left, beam_right)
+}
+
+/// Scores a filled engraved notehead using a tilted (-25 deg) ellipse interior vs outer halo,
+/// diagonal corner lightness, and horizontal slab rejection (blocks beam endpoints & ledger clusters).
+fn score_filled_notehead(
+    img: &BinaryImage,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    sp: f32,
+) -> Option<f32> {
+    let (t_all, t_inner, _) = sample_tilted_ellipse_fill(img, cx, cy, rx, ry);
+    let (a_all, a_inner, _) = sample_ellipse_fill(img, cx, cy, rx, ry);
+    // Support both engraved tilted (-25 deg) noteheads and flatter/upright fonts.
+    let (fill_all, fill_inner, is_tilted) = if t_all >= a_all {
+        (t_all, t_inner, true)
+    } else {
+        (a_all, a_inner, false)
+    };
+    if fill_all < 0.68 || fill_inner < 0.78 {
+        return None;
+    }
+
+    // Reject thick horizontal beams extending far past either side of the stem.
+    let left_ext = sample_ellipse_fill(img, cx - rx * 1.48, cy, rx * 0.55, ry * 0.48).0;
+    let right_ext = sample_ellipse_fill(img, cx + rx * 1.48, cy, rx * 0.55, ry * 0.48).0;
+    if left_ext > 0.55 && right_ext > 0.55 {
+        return None;
+    }
+
+    // Vertical contrast: a real oval is bounded by paper above AND/OR below (beams/slabs fail!).
+    let above_fill = sample_ellipse_fill(
+        img,
+        cx,
+        (cy - ry * 1.55).max(0.0),
+        rx * 0.65,
+        ry * 0.36,
+    )
+    .0;
+    let below_fill = sample_ellipse_fill(
+        img,
+        cx,
+        (cy + ry * 1.55).min(img.height as f32 - 1.0),
+        rx * 0.65,
+        ry * 0.36,
+    )
+    .0;
+    if above_fill >= 0.52 && below_fill >= 0.52 || above_fill.min(below_fill) >= 0.38 {
+        return None;
+    }
+
+    // Reject dense rectangular blocks / thick beam stubs by checking the 2 off-axis corners
+    // (top-left & bottom-right for tilted noteheads; all 4 corners must not all be solid).
+    let cr = (sp * 0.16).max(1.5);
+    let tl = sample_ellipse_fill(img, (cx - rx * 0.88).max(0.0), (cy - ry * 1.08).max(0.0), cr, cr).0;
+    let br = sample_ellipse_fill(
+        img,
+        (cx + rx * 0.88).min(img.width as f32 - 1.0),
+        (cy + ry * 1.08).min(img.height as f32 - 1.0),
+        cr,
+        cr,
+    )
+    .0;
+    if tl > 0.65 && br > 0.65 {
+        return None;
+    }
+
+    let tilt_bonus = if is_tilted { 0.04 } else { 0.0 };
+    let halo_pen = 0.15 * (above_fill + below_fill);
+    Some((fill_all + 0.35 * fill_inner + tilt_bonus - halo_pen).max(0.0))
+}
+
+fn sample_tilted_ellipse_fill(
+    img: &BinaryImage,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+) -> (f32, f32, f32) {
+    // Tilt -25 deg (bottom-left to top-right in y-down image coords).
+    const COS_A: f32 = 0.906_307_8;
+    const SIN_A: f32 = 0.422_618_27;
+    let pad = rx.max(ry) + 1.0;
+    let x0 = (cx - pad).floor().max(0.0) as usize;
+    let x1 = (cx + pad).ceil().min((img.width - 1) as f32) as usize;
+    let y0 = (cy - pad).floor().max(0.0) as usize;
+    let y1 = (cy + pad).ceil().min((img.height - 1) as f32) as usize;
+
+    let inv_rx2 = 1.0 / (rx * rx).max(1.0);
+    let inv_ry2 = 1.0 / (ry * ry).max(1.0);
+
+    let mut all_tot = 0u32;
+    let mut all_ink = 0u32;
+    let mut in_tot = 0u32;
+    let mut in_ink = 0u32;
+    let mut rg_tot = 0u32;
+    let mut rg_ink = 0u32;
+
+    for y in y0..=y1 {
+        let dy = y as f32 - cy;
+        let row = img.row(y);
+        for x in x0..=x1 {
+            let dx = x as f32 - cx;
+            let u = dx * COS_A - dy * SIN_A;
+            let v = dx * SIN_A + dy * COS_A;
+            let d2 = u * u * inv_rx2 + v * v * inv_ry2;
+            if d2 <= 1.0 {
+                let val = row[x] as u32;
+                all_tot += 1;
+                all_ink += val;
+                if d2 <= 0.34 {
+                    in_tot += 1;
+                    in_ink += val;
+                } else {
+                    rg_tot += 1;
+                    rg_ink += val;
+                }
+            }
         }
     }
-    final_heads
+    (
+        all_ink as f32 / all_tot.max(1) as f32,
+        in_ink as f32 / in_tot.max(1) as f32,
+        rg_ink as f32 / rg_tot.max(1) as f32,
+    )
 }
 
 fn sample_ellipse_fill(img: &BinaryImage, cx: f32, cy: f32, rx: f32, ry: f32) -> (f32, f32, f32) {
@@ -1058,26 +1459,54 @@ fn dedup_noteheads(mut heads: Vec<RawNotehead>, dist: f32) -> Vec<RawNotehead> {
     out
 }
 
-/// Counts thick parallel beams adjacent to a stem's tip (left and right separately so partial
-/// 16th/32nd beams are captured accurately!).
-fn count_beams_at_stem_tip(
+/// Detects thick parallel beams adjacent to one end of a stem (left and right separately so
+/// partial 16th/32nd beams AND beam vertical exclusion zones are preserved!).
+/// Verifies horizontal continuity out to `~1.05 * sp` (with slope tolerance) so noteheads and
+/// flags are not miscounted as beams.
+fn find_beam_bands_at_end(
     img: &BinaryImage,
     stem: &Stem,
-    stem_dir: StemDir,
+    end_dir: StemDir,
     sp: f32,
-) -> (u8, u8) {
-    let min_beam_t = (sp * 0.24).round().max(2.0) as usize;
-    let max_beam_t = (sp * 0.78).round().max(5.0) as usize;
-    let probe_off = (sp * 0.55).round().max(4.0) as i32;
+) -> StemEndBeams {
+    // Engraved beams are ~0.35–0.50*sp thick (strictly thinner than ~0.95*sp noteheads) and
+    // continue continuously well past a notehead's outer edge (~1.22*sp from stem).
+    let min_beam_t = (sp * 0.20).round().max(2.0) as usize;
+    let max_beam_t = (sp * 0.64).round().max(4.0) as usize;
+    let max_double_beam_min = (sp * 0.80).round().max(6.0) as usize;
+    let max_merged_beam_t = (sp * 1.45).round().max(10.0) as usize;
+    let probe_near = (sp * 0.42).round().max(3.0) as i32;
+    let probe_mid = (sp * 0.72).round().max(5.0) as i32;
+    let probe_out = (sp * 1.00).round().max(8.0) as i32;
+    let probe_far = (sp * 1.28).round().max(10.0) as i32;
+    let probe_far2 = (sp * 1.58).round().max(13.0) as i32;
     let scan_depth = (sp * 3.1).round() as usize;
+    let slope_tol = (sp * 0.45).round().max(3.0) as i32;
 
-    let count_side = |dx: i32| -> u8 {
-        let px = stem.x.round() as i32 + dx;
+    let mut out = StemEndBeams::default();
+    let has_ink_near = |px: i32, py: i32, tol: i32| -> bool {
         if px < 0 || px >= img.width as i32 {
+            return false;
+        }
+        for dy in -tol..=tol {
+            if img.get_clamped(px, py + dy) != 0 {
+                return true;
+            }
+        }
+        false
+    };
+
+    let mut scan_side = |sign: i32| -> u8 {
+        let px_mid = stem.x.round() as i32 + sign * probe_mid;
+        if px_mid < 0 || px_mid >= img.width as i32 {
             return 0;
         }
-        let px = px as usize;
-        let (y0, y1) = match stem_dir {
+        let px_near = stem.x.round() as i32 + sign * probe_near;
+        let px_out = stem.x.round() as i32 + sign * probe_out;
+        let px_far = stem.x.round() as i32 + sign * probe_far;
+        let px_far2 = stem.x.round() as i32 + sign * probe_far2;
+        let px = px_mid as usize;
+        let (y0, y1) = match end_dir {
             StemDir::Up => (
                 stem.y_top.saturating_sub(2),
                 (stem.y_top + scan_depth).min(img.height.saturating_sub(1)),
@@ -1097,12 +1526,35 @@ fn count_beams_at_stem_tip(
                     y += 1;
                 }
                 let run_h = y - start;
-                if run_h >= min_beam_t && run_h <= max_beam_t {
-                    // Verify beam extends horizontally at least 2 px on each side (not a dot/accidental!).
-                    let mid_y = start + run_h / 2;
-                    let horiz = img.count_ink(px.saturating_sub(2), mid_y, (px + 3).min(img.width), mid_y + 1);
-                    if horiz >= 4 {
-                        beams += 1;
+                if run_h >= min_beam_t && run_h <= max_merged_beam_t {
+                    let mid_y = (start + run_h / 2) as i32;
+                    let horiz = img.count_ink(
+                        px.saturating_sub(2),
+                        mid_y as usize,
+                        (px + 3).min(img.width),
+                        mid_y as usize + 1,
+                    );
+                    let continuous = horiz >= 4
+                        && has_ink_near(px_near, mid_y, slope_tol)
+                        && has_ink_near(px_out, mid_y, slope_tol)
+                        && has_ink_near(px_far, mid_y, slope_tol);
+                    if run_h <= max_beam_t && continuous {
+                        out.y_lo = Some(out.y_lo.map_or(start, |v| v.min(start)));
+                        out.y_hi = Some(out.y_hi.map_or(y - 1, |v| v.max(y - 1)));
+                        beams = (beams + 1).min(4);
+                        if beams >= 4 {
+                            break;
+                        }
+                    } else if run_h > max_beam_t
+                        && continuous
+                        && has_ink_near(px_far2, mid_y, slope_tol)
+                    {
+                        // Heavy/slanted beam(s) continuing far past notehead width: count 2 only when
+                        // clearly thicker than a single slanted beam (`>= 0.80*sp`).
+                        out.y_lo = Some(out.y_lo.map_or(start, |v| v.min(start)));
+                        out.y_hi = Some(out.y_hi.map_or(y - 1, |v| v.max(y - 1)));
+                        let add = if run_h >= max_double_beam_min { 2 } else { 1 };
+                        beams = (beams + add).min(4);
                         if beams >= 4 {
                             break;
                         }
@@ -1115,7 +1567,48 @@ fn count_beams_at_stem_tip(
         beams
     };
 
-    (count_side(-probe_off), count_side(probe_off))
+    out.left = scan_side(-1);
+    out.right = scan_side(1);
+
+    // If a continuous beam was confirmed at this stem end, also fold adjacent short partial
+    // 16th/32nd beam hooks (within ~1.1*sp of the confirmed beam) into the exclusion band
+    // so hooks never get misclassified as chord noteheads (e.g., D.667 Violin m.7!).
+    if out.max() > 0 {
+        if let (Some(mut lo), Some(mut hi)) = (out.y_lo, out.y_hi) {
+            let ext_pad = (sp * 0.85).round() as usize;
+            let scan_lo = lo.saturating_sub(ext_pad);
+            let scan_hi = (hi + ext_pad).min(img.height.saturating_sub(1));
+            for sign in [-1i32, 1i32] {
+                let px_i = stem.x.round() as i32 + sign * probe_near;
+                if px_i < 0 || px_i >= img.width as i32 {
+                    continue;
+                }
+                let px = px_i as usize;
+                let mut y = scan_lo;
+                while y <= scan_hi {
+                    if img.get(px, y) != 0 {
+                        let start = y;
+                        while y <= scan_hi && img.get(px, y) != 0 {
+                            y += 1;
+                        }
+                        let run_h = y - start;
+                        if run_h >= min_beam_t && run_h <= max_beam_t {
+                            let mid_y = start + run_h / 2;
+                            if img.count_ink(px.saturating_sub(2), mid_y, (px + 3).min(img.width), mid_y + 1) >= 4 {
+                                lo = lo.min(start);
+                                hi = hi.max(y - 1);
+                            }
+                        }
+                    } else {
+                        y += 1;
+                    }
+                }
+            }
+            out.y_lo = Some(lo);
+            out.y_hi = Some(hi);
+        }
+    }
+    out
 }
 
 fn count_flags_at_stem_tip(img: &BinaryImage, stem: &Stem, stem_dir: StemDir, sp: f32) -> u8 {
@@ -1146,25 +1639,64 @@ fn count_flags_at_stem_tip(img: &BinaryImage, stem: &Stem, stem_dir: StemDir, sp
     hits.min(3)
 }
 
-fn count_dots_right(img: &BinaryImage, comps: &[BBox], hx: f32, hy: f32, sp: f32) -> u8 {
-    let mut dots = 0u8;
-    for c in comps {
-        let dx = c.cx() - hx;
-        let dy = (c.cy() - hy).abs();
-        if dx < sp * 0.55 || dx > sp * 1.45 || dy > sp * 0.58 {
+fn count_dots_right(
+    staff: &DetectedStaff,
+    comps: &[BBox],
+    claimed: &mut [bool],
+    hx: f32,
+    hy: f32,
+    stem_x: f32,
+    sp: f32,
+) -> u8 {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, c) in comps.iter().enumerate() {
+        if claimed[i] {
             continue;
         }
-        let w_sp = c.width() as f32 / sp;
-        let h_sp = c.height() as f32 / sp;
-        if (0.18..=0.44).contains(&w_sp) && (0.18..=0.44).contains(&h_sp) && c.fill() >= 0.58 {
-            let _ = img;
-            dots += 1;
-            if dots >= 1 {
-                break;
+        let cx = c.cx();
+        let cy = c.cy();
+        let dx = cx - hx;
+        let dy = (cy - hy).abs();
+        if dx < sp * 0.58 || dx > sp * 1.48 || dy > sp * 0.58 {
+            continue;
+        }
+        // Ignore staccato dots aligned vertically with the stem
+        if (cx - stem_x).abs() < sp * 0.25 && dy > sp * 0.42 {
+            continue;
+        }
+        let w = c.width() as f32;
+        let h = c.height() as f32;
+        let w_sp = w / sp;
+        let h_sp = h / sp;
+        let aspect = w / h.max(1.0);
+        // Real Breitkopf augmentation dots measure ~0.49-0.55*sp (10x9 px on 18.25 px piano staff).
+        if !(0.20..=0.62).contains(&w_sp)
+            || !(0.20..=0.62).contains(&h_sp)
+            || !(0.58..=1.70).contains(&aspect)
+            || c.fill() < 0.64
+        {
+            continue;
+        }
+        // Real augmentation dots inside the staff sit in staff spaces, never directly on a line
+        // (guards against broken staff-line flecks surviving removal).
+        let y_top = staff.line_y_at(0, cx);
+        let y_bot = staff.line_y_at(4, cx);
+        if cy >= y_top - sp * 0.25 && cy <= y_bot + sp * 0.25 {
+            let on_line = (0..5).any(|li| (cy - staff.line_y_at(li, cx)).abs() < sp * 0.14);
+            if on_line {
+                continue;
             }
         }
+        if best.map(|b| dx < b.1).unwrap_or(true) {
+            best = Some((i, dx));
+        }
     }
-    dots
+    if let Some((idx, _)) = best {
+        claimed[idx] = true;
+        1
+    } else {
+        0
+    }
 }
 
 fn detect_accidental_left(
@@ -1230,12 +1762,13 @@ fn detect_whole_notes(
     x0: usize,
     x1: usize,
     sp: f32,
+    stems: &[Stem],
     used_heads: &[(usize, usize, usize, usize)],
     excluded: &[(usize, usize, usize, usize)],
 ) -> Vec<RawNotehead> {
     let mut out = Vec::new();
-    let rx = (sp * 0.80).max(5.0);
-    let ry = (sp * 0.48).max(4.0);
+    let rx = (sp * 0.78).max(5.0);
+    let ry = (sp * 0.46).max(4.0);
     let y_lo = (staff.y_top() - sp * 1.5).round().max(ry) as usize;
     let y_hi = (staff.y_bottom() + sp * 1.5).round().min(img.height as f32 - ry - 1.0) as usize;
     let step = (sp * 0.30).round().max(2.0) as usize;
@@ -1245,28 +1778,46 @@ fn detect_whole_notes(
         let mut x = x0 + rx as usize;
         while x + (rx as usize) < x1 {
             let blocked = excluded.iter().any(|&(a, b, d, e)| x >= a && x <= d && y >= b && y <= e)
-                || used_heads.iter().any(|&(a, b, d, e)| x >= a && x <= d && y >= b && y <= e);
+                || used_heads.iter().any(|&(a, b, d, e)| x >= a && x <= d && y >= b && y <= e)
+                || stems.iter().any(|s| {
+                    (x as f32 - s.x).abs() <= sp * 1.15
+                        && y as f32 >= s.y_top as f32 - sp * 0.4
+                        && y as f32 <= s.y_bot as f32 + sp * 0.4
+                });
             if !blocked {
                 let (fill_all, fill_inner, fill_ring) = sample_ellipse_fill(img, x as f32, y as f32, rx, ry);
-                if fill_ring >= 0.54 && fill_inner <= 0.20 && fill_all <= 0.48 {
-                    out.push(RawNotehead {
-                        x: x as f32,
-                        y: y as f32,
-                        staff_step: staff.y_to_staff_step(x as f32, y as f32),
-                        hollow: true,
-                        whole_like: true,
-                        dots: 0,
-                        accidental: None,
-                        stem_dir: StemDir::None,
-                        stem_x: None,
-                        beam_count: 0,
-                        flag_count: 0,
-                        has_staccato: false,
-                        has_accent: false,
-                        confidence: fill_ring,
-                    });
-                    x += (sp * 1.8) as usize;
-                    continue;
+                if fill_ring >= 0.56 && fill_inner <= 0.16 && fill_all <= 0.46 {
+                    // Require balanced walls in all 4 directions + clean paper immediately outside left/right.
+                    let rx_i = (rx * 0.55).round().max(2.0) as usize;
+                    let ry_i = (ry * 0.85).round().max(2.0) as usize;
+                    let top_wall = img.count_ink(x.saturating_sub(rx_i), y.saturating_sub(ry_i + 2), (x + rx_i).min(img.width), y.saturating_sub(1));
+                    let bot_wall = img.count_ink(x.saturating_sub(rx_i), (y + 1).min(img.height), (x + rx_i).min(img.width), (y + ry_i + 2).min(img.height));
+                    let l_wall = img.count_ink((x as f32 - rx * 1.12).max(0.0) as usize, y.saturating_sub(2), (x as f32 - rx * 0.45).max(0.0) as usize, (y + 3).min(img.height));
+                    let r_wall = img.count_ink((x as f32 + rx * 0.45).max(0.0) as usize, y.saturating_sub(2), (x as f32 + rx * 1.12).min(img.width as f32) as usize, (y + 3).min(img.height));
+                    let outer_l = sample_ellipse_fill(img, (x as f32 - rx * 1.45).max(0.0), y as f32, rx * 0.25, ry * 0.5).0;
+                    let outer_r = sample_ellipse_fill(img, (x as f32 + rx * 1.45).min(img.width as f32 - 1.0), y as f32, rx * 0.25, ry * 0.5).0;
+                    if top_wall >= 3 && bot_wall >= 3 && l_wall >= 3 && r_wall >= 3 && outer_l < 0.35 && outer_r < 0.35 {
+                        out.push(RawNotehead {
+                            x: x as f32,
+                            y: y as f32,
+                            staff_step: staff.y_to_staff_step(x as f32, y as f32),
+                            hollow: true,
+                            whole_like: true,
+                            dots: 0,
+                            accidental: None,
+                            stem_dir: StemDir::None,
+                            stem_x: None,
+                            beam_count: 0,
+                            beam_left: 0,
+                            beam_right: 0,
+                            flag_count: 0,
+                            has_staccato: false,
+                            has_accent: false,
+                            confidence: fill_ring,
+                        });
+                        x += (sp * 1.8) as usize;
+                        continue;
+                    }
                 }
             }
             x += step;
@@ -1435,12 +1986,15 @@ fn detect_markings(
             }
         }
 
-        // 3. Trill (`tr`): compact bold cluster hovering just above staff top line (reject high text/slurs)
-        if cy < y_top - sp * 0.55
+        // 3. Trill (`tr`): compact italic two-letter glyph hovering above staff top line
+        //    (measured ~1.92x1.86*sp, fill 0.46 on Breitkopf D.667).
+        if cy < y_top - sp * 0.65
             && cy > y_top - sp * 2.55
-            && (1.2..=2.55).contains(&w_sp)
-            && (0.95..=1.85).contains(&h_sp)
-            && (0.32..=0.60).contains(&fill)
+            && (1.45..=2.35).contains(&w_sp)
+            && (1.30..=2.15).contains(&h_sp)
+            && (0.34..=0.56).contains(&fill)
+            && !used_heads.iter().any(|&(a, b, d, e)| c.overlaps(a, b, d, e))
+            && is_trill_glyph(img, c)
         {
             markings.push(RawMarking {
                 x: c.x0 as f32,
@@ -1504,6 +2058,31 @@ fn detect_markings(
     markings
 }
 
+/// Checks structural profile of engraved italic `tr`: near-square aspect, substantial ink in
+/// left ('t') and right ('r') halves, and open top-right / bottom-left whitespace typical of italic `tr`.
+fn is_trill_glyph(img: &BinaryImage, c: &BBox) -> bool {
+    let w = c.width();
+    let h = c.height();
+    if w < 8 || h < 8 {
+        return false;
+    }
+    let aspect = w as f32 / h as f32;
+    if !(0.75..=1.95).contains(&aspect) {
+        return false;
+    }
+    let mx = c.x0 + w / 2;
+    let my = c.y0 + h / 2;
+    let tl = img.count_ink(c.x0, c.y0, mx, my) as f32;
+    let tr = img.count_ink(mx, c.y0, c.x1 + 1, my) as f32;
+    let bl = img.count_ink(c.x0, my, mx, c.y1 + 1) as f32;
+    let br = img.count_ink(mx, my, c.x1 + 1, c.y1 + 1) as f32;
+    let tot = (tl + tr + bl + br).max(1.0);
+    // Both left and right halves carry substantial ink ('t' + 'r'), and neither is a solid square.
+    let left_f = (tl + bl) / tot;
+    let right_f = (tr + br) / tot;
+    left_f >= 0.30 && right_f >= 0.25 && (bl + tr) / tot >= 0.25
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1560,5 +2139,114 @@ mod tests {
         );
         let steps: Vec<i32> = res.noteheads.iter().map(|n| n.staff_step).collect();
         assert!(steps.contains(&1) && steps.contains(&8), "unexpected steps: {steps:?}");
+    }
+
+    #[test]
+    fn rejects_beam_tip_false_notehead_and_keeps_harmonic_second() {
+        let w = 600;
+        let h = 250;
+        let mut img = BinaryImage::new(w, h);
+        for l in 0..5 {
+            let y = 80 + l * 12;
+            for x in 20..580 {
+                img.set(x, y, 1);
+            }
+        }
+        let staves = detect_staves(&img);
+        let staff = &staves[0];
+
+        // Stem-up note at x=200 with a single F4 head on LEFT (192, 122) AND a thick beam
+        // crossing right from x=200..260 at y=65..70 (must NOT create a fake notehead near top!).
+        let mut nostaff = BinaryImage::new(w, h);
+        for y in 65..=128 {
+            nostaff.set(200, y, 1);
+            nostaff.set(201, y, 1);
+        }
+        for y in 65..=70 {
+            for x in 200..=260 {
+                nostaff.set(x, y, 1);
+            }
+        }
+        for y in 116..=128 {
+            for x in 184..=200 {
+                let dx = (x as f32 - 192.0) / 7.0;
+                let dy = (y as f32 - 122.0) / 5.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    nostaff.set(x, y, 1);
+                }
+            }
+        }
+        // Second note on same beam at x=260 so beam continuity holds.
+        for y in 65..=128 {
+            nostaff.set(260, y, 1);
+            nostaff.set(261, y, 1);
+        }
+        for y in 110..=122 {
+            for x in 244..=260 {
+                let dx = (x as f32 - 252.0) / 7.0;
+                let dy = (y as f32 - 116.0) / 5.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    nostaff.set(x, y, 1);
+                }
+            }
+        }
+
+        let mbox = MeasureBox {
+            index_in_system: 1,
+            x0: 100,
+            x1: 400,
+            barline_after: BarlineKind::Regular,
+        };
+        let res = recognize_measure(&nostaff, &img, 0, 0, staff, 0, &mbox, 1, false, 40.0, 40.0, Some(ClefKind::Treble));
+        assert_eq!(
+            res.noteheads.len(),
+            2,
+            "expected exactly 2 beamed eighth notes (no beam-tip false chord tones), got {:?}",
+            res.noteheads
+        );
+        assert!(res.noteheads.iter().all(|n| n.beam_count == 1), "expected 1 beam on each note");
+        assert_eq!(res.noteheads[0].beam_right, 1);
+        assert_eq!(res.noteheads[1].beam_left, 1);
+
+        // Now add a harmonic second on the RIGHT side of the first stem (cx=208, cy=116, dy=6 = 0.5*sp).
+        for y in 110..=122 {
+            for x in 201..=216 {
+                let dx = (x as f32 - 208.0) / 7.0;
+                let dy = (y as f32 - 116.0) / 5.0;
+                if dx * dx + dy * dy <= 1.0 {
+                    nostaff.set(x, y, 1);
+                }
+            }
+        }
+        let res2 = recognize_measure(&nostaff, &img, 0, 0, staff, 0, &mbox, 1, false, 40.0, 40.0, Some(ClefKind::Treble));
+        assert_eq!(
+            res2.noteheads.len(),
+            3,
+            "expected harmonic second (2 heads on first stem + 1 on second), got {:?}",
+            res2.noteheads
+        );
+    }
+
+    #[test]
+    fn deduplicates_dots_and_ignores_dot_on_staff_line() {
+        let w = 400;
+        let h = 200;
+        let mut img = BinaryImage::new(w, h);
+        for l in 0..5 {
+            let y = 60 + l * 12;
+            for x in 20..380 {
+                img.set(x, y, 1);
+            }
+        }
+        let staff = &detect_staves(&img)[0];
+        let comps = vec![
+            // Dot sitting right on line 3 (y=84) -> must be ignored!
+            BBox { x0: 112, y0: 82, x1: 115, y1: 85, area: 14 },
+            // Dot sitting in space below line 3 (y=90) -> must be claimed once!
+            BBox { x0: 112, y0: 89, x1: 115, y1: 92, area: 14 },
+        ];
+        let mut claimed = vec![false; comps.len()];
+        assert_eq!(count_dots_right(staff, &comps, &mut claimed, 100.0, 90.0, 107.0, 12.0), 1);
+        assert_eq!(count_dots_right(staff, &comps, &mut claimed, 100.0, 90.0, 107.0, 12.0), 0);
     }
 }

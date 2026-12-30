@@ -10,7 +10,10 @@ use anyhow::{bail, Result};
 use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+static TMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct PipelineConfig {
@@ -47,7 +50,9 @@ pub fn run_pipeline(cfg: &PipelineConfig) -> Result<Score> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let tmp_dir = std::env::temp_dir().join(format!("faster-audiveris-{}", std::process::id()));
+    let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("faster-audiveris-{}-{seq}", std::process::id()));
 
     let t_extract = Instant::now();
     let page_paths: Vec<(usize, PathBuf)> = if ext == "pdf" {
@@ -126,13 +131,14 @@ pub fn run_pipeline(cfg: &PipelineConfig) -> Result<Score> {
                     let sys = &systems[sys_i];
                     let st = &sys.staves[st_i];
                     let mbox = &sys.measures[m_i];
+                    let slot_idx = sys.staff_slots.get(st_i).copied().unwrap_or(st_i);
                     recognize_measure(
                         &nostaff,
                         &bin,
                         page_idx,
                         sys_i,
                         st,
-                        st_i,
+                        slot_idx,
                         mbox,
                         0, // assigned sequentially after page gather
                         is_opening_page && sys_i == 0,
@@ -156,6 +162,29 @@ pub fn run_pipeline(cfg: &PipelineConfig) -> Result<Score> {
                     bin.height,
                     meas_summary.join(", ")
                 );
+                for sys in &systems {
+                    let st_info: Vec<String> = sys
+                        .staves
+                        .iter()
+                        .enumerate()
+                        .map(|(si, st)| {
+                            let slot = sys.staff_slots.get(si).copied().unwrap_or(si);
+                            let c0 = raw_measures
+                                .iter()
+                                .find(|rm| rm.system_index == sys.index && rm.staff_in_system == slot && rm.measure_in_system == 0)
+                                .map(|rm| {
+                                    rm.clefs
+                                        .iter()
+                                        .map(|c| format!("{}{}", c.clef.default_name().chars().next().unwrap_or('?'), if c.is_cue { "*" } else { "" }))
+                                        .collect::<Vec<_>>()
+                                        .join("+")
+                                })
+                                .unwrap_or_default();
+                            format!("s{slot}[{:.0}..{:.0} sp={:.1} {c0}]", st.y_top(), st.y_bottom(), st.interline)
+                        })
+                        .collect();
+                    eprintln!("  sys#{}: {}", sys.index + 1, st_info.join(" "));
+                }
             }
 
             Ok(PageResult {
@@ -200,13 +229,14 @@ pub fn run_pipeline(cfg: &PipelineConfig) -> Result<Score> {
             systems_detected += 1;
             staves_detected += sys.staves.len();
             raw_barlines += sys.barlines.len();
-            if sys.staves.len() > max_staves_per_system {
-                max_staves_per_system = sys.staves.len();
-                brace_votes.resize(max_staves_per_system, 0);
-            }
             for (si, st) in sys.staves.iter().enumerate() {
+                let slot = sys.staff_slots.get(si).copied().unwrap_or(si);
+                if slot + 1 > max_staves_per_system {
+                    max_staves_per_system = slot + 1;
+                    brace_votes.resize(max_staves_per_system, 0);
+                }
                 if st.brace_to_next {
-                    brace_votes[si] += 1;
+                    brace_votes[slot] += 1;
                 }
             }
             sys_offsets.push(global_measure_cursor);

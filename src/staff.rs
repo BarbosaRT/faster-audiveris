@@ -93,51 +93,73 @@ pub fn detect_staves(img: &BinaryImage) -> Vec<DetectedStaff> {
     let w = img.width;
     let h = img.height;
 
-    // Sample 3 vertical strips (left-mid, center, right-mid) so even slight curvature/skew
-    // leaves every staff line razor-sharp inside each strip!
-    let strip_w = ((w as f32 * 0.16) as usize).clamp(160, 500);
+    // Sample 5 narrower vertical strips across the page so residual skew, Dover spine curvature,
+    // indented opening systems, and partial-width final systems all stay sharp inside each strip.
+    let strip_w = ((w as f32 * 0.10) as usize).clamp(90, 320);
     let centers = [
-        (w as f32 * 0.27) as usize,
+        (w as f32 * 0.18) as usize,
+        (w as f32 * 0.34) as usize,
         w / 2,
-        (w as f32 * 0.73) as usize,
+        (w as f32 * 0.66) as usize,
+        (w as f32 * 0.82) as usize,
     ];
-    let mut strip_candidates: Vec<Vec<RawLine>> = Vec::with_capacity(3);
+    let mut strip_candidates: Vec<Vec<RawLine>> = Vec::with_capacity(centers.len());
     for &cx in &centers {
         let xa = cx.saturating_sub(strip_w / 2).max(1);
         let xb = (xa + strip_w).min(w);
         strip_candidates.push(detect_strip_lines(img, xa, xb));
     }
 
-    // Use the strip with the cleanest candidate count near multiples of 5, preferring center;
-    // merge/confirm lines across strips using tight vertical matching (+/- 12 px) so beams or
-    // localized smudges cannot invent spurious lines and broken hairlines get recovered.
     let min_sp = (h as f32 * 0.0022).max(5.5);
     let max_sp = (h as f32 * 0.016).max(38.0);
-    let max_match_dy = (h as f32 * 0.0014).clamp(3.0, 6.0);
+    let max_match_dy = (h as f32 * 0.0020).clamp(4.0, 8.0);
 
-    // Build consensus raw lines from the union of all 3 strips; keep lines observed in >= 2 strips!
-    let mut pool: Vec<(f32, f32, u8)> = Vec::new(); // (y_sum, thick_max, strip_votes)
-    for list in &strip_candidates {
+    // Build consensus raw lines from all 5 strips using running last-strip y so gentle keystone/spine
+    // tilt chains smoothly from strip to strip (e.g. -14 px across page width on D.667 p.20!).
+    // Each pool slot accepts at most ONE peak per strip (`*ls < s_idx`) and binds to the closest
+    // match so dense 32nd-note beams inside a single strip cannot swallow an adjacent staff line.
+    let mut pool: Vec<(f32, f32, f32, u8, u8)> = Vec::new(); // (y_sum, last_y, thick_max, strip_votes, last_strip)
+    for (s_idx, list) in strip_candidates.iter().enumerate() {
+        let su = s_idx as u8;
         for rl in list {
-            if let Some(slot) = pool
+            let best_slot = pool
                 .iter_mut()
-                .find(|(ys, _, cnt)| ((ys / *cnt as f32) - rl.y_center).abs() <= max_match_dy)
-            {
+                .enumerate()
+                .filter_map(|(pi, slot)| {
+                    if slot.4 >= su {
+                        return None;
+                    }
+                    let d_strips = (s_idx as i32 - slot.4 as i32).max(1) as f32;
+                    let step_tol = (max_match_dy * (0.75 + 0.35 * d_strips)).min(max_match_dy * 1.6);
+                    let dist = (slot.1 - rl.y_center).abs();
+                    if dist <= step_tol {
+                        Some((pi, dist))
+                    } else {
+                        None
+                    }
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(pi, _)| pi);
+
+            if let Some(pi) = best_slot {
+                let slot = &mut pool[pi];
                 slot.0 += rl.y_center;
-                slot.1 = slot.1.max(rl.thickness);
-                slot.2 = slot.2.saturating_add(1);
+                slot.1 = rl.y_center;
+                slot.2 = slot.2.max(rl.thickness);
+                slot.3 = slot.3.saturating_add(1);
+                slot.4 = su;
             } else {
-                pool.push((rl.y_center, rl.thickness, 1));
+                pool.push((rl.y_center, rl.y_center, rl.thickness, 1, su));
             }
         }
     }
     let mut merged: Vec<RawLine> = pool
         .into_iter()
-        .filter(|&(_, _, votes)| votes >= 2)
-        .map(|(ys, th, votes)| RawLine {
+        .filter(|&(_, _, _, votes, _)| votes >= 2)
+        .map(|(ys, _, th, votes, _)| RawLine {
             y_center: ys / votes as f32,
             thickness: th,
-            coverage: votes as f32 / 3.0,
+            coverage: votes as f32 / centers.len() as f32,
         })
         .collect();
     merged.sort_by(|a, b| a.y_center.total_cmp(&b.y_center));
@@ -164,19 +186,50 @@ pub fn detect_staves(img: &BinaryImage) -> Vec<DetectedStaff> {
 
     let mut staves: Vec<DetectedStaff> = Vec::new();
     let mut i = 0usize;
-    while i + 4 < merged.len() {
-        let ys: [f32; 5] = [
-            merged[i].y_center,
-            merged[i + 1].y_center,
-            merged[i + 2].y_center,
-            merged[i + 3].y_center,
-            merged[i + 4].y_center,
-        ];
-        let ds = [ys[1] - ys[0], ys[2] - ys[1], ys[3] - ys[2], ys[4] - ys[3]];
-        let dmin = ds.iter().copied().fold(f32::INFINITY, f32::min);
-        let dmax = ds.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    while i + 3 < merged.len() {
+        // Score valid 5-line windows; when a stray beam/slur line (low coverage) sits ~1*sp above
+        // a real staff so BOTH `i..i+5` and `i+1..i+6` look spaced, pick the higher-coverage window!
+        let check_window = |start: usize| -> Option<(f32, f32, [f32; 5])> {
+            if start + 4 >= merged.len() {
+                return None;
+            }
+            let ys = [
+                merged[start].y_center,
+                merged[start + 1].y_center,
+                merged[start + 2].y_center,
+                merged[start + 3].y_center,
+                merged[start + 4].y_center,
+            ];
+            let ds = [ys[1] - ys[0], ys[2] - ys[1], ys[3] - ys[2], ys[4] - ys[3]];
+            let dmin = ds.iter().copied().fold(f32::INFINITY, f32::min);
+            let dmax = ds.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            if dmin >= min_sp && dmax <= max_sp && dmax / dmin <= 1.28 {
+                let cov_sum: f32 = (0..5).map(|k| merged[start + k].coverage).sum();
+                let reg_bonus = (1.28 - (dmax / dmin)).max(0.0) * 1.5;
+                Some((cov_sum + reg_bonus, dmax / dmin, ys))
+            } else {
+                None
+            }
+        };
 
-        if dmin >= min_sp && dmax <= max_sp && dmax / dmin <= 1.28 {
+        if let Some((score0, _, _)) = check_window(i) {
+            // Advance past weak leading stray line(s) if shifting by +1 or +2 gives a stronger 5-line staff.
+            let mut best_start = i;
+            let mut best_score = score0;
+            for shift in 1..=2 {
+                if let Some((sc, _, _)) = check_window(i + shift) {
+                    if sc > best_score + 0.05 {
+                        best_score = sc;
+                        best_start = i + shift;
+                    }
+                }
+            }
+            if best_start > i {
+                i = best_start;
+                continue;
+            }
+            let (_, _, ys) = check_window(i).unwrap();
+            let ds = [ys[1] - ys[0], ys[2] - ys[1], ys[3] - ys[2], ys[4] - ys[3]];
             let sp = ds.iter().sum::<f32>() / 4.0;
             let thick = (0..5).map(|k| merged[i + k].thickness).sum::<f32>() / 5.0;
             let (x_left, x_right) = find_staff_x_bounds(img, &ys, sp);
@@ -205,7 +258,8 @@ pub fn detect_staves(img: &BinaryImage) -> Vec<DetectedStaff> {
             i += 5;
             continue;
         }
-        // Fallback: if 4 consecutive lines match spacing and 1 line is missing (broken/merged hairline), interpolate it!
+        // Fallback: if 4 consecutive lines match spacing and 1 line is missing (broken/merged hairline),
+        // interpolate top, bottom, OR an interior missing line (`2*sp` gap)!
         if i + 3 < merged.len() {
             let d0 = merged[i + 1].y_center - merged[i].y_center;
             let d1 = merged[i + 2].y_center - merged[i + 1].y_center;
@@ -213,14 +267,16 @@ pub fn detect_staves(img: &BinaryImage) -> Vec<DetectedStaff> {
             let ds3 = [d0, d1, d2];
             let mn = ds3.iter().copied().fold(f32::INFINITY, f32::min);
             let mx = ds3.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+
+            let mut recovered_ys: Option<[f32; 5]> = None;
             if mn >= min_sp && mx <= max_sp && mx / mn <= 1.24 {
                 let sp = (d0 + d1 + d2) / 3.0;
                 let cand_top = merged[i].y_center - sp;
                 let cand_bot = merged[i + 3].y_center + sp;
                 let score_top = strip_row_coverage_at(img, cand_top, w / 2, strip_w);
                 let score_bot = strip_row_coverage_at(img, cand_bot, w / 2, strip_w);
-                if score_top.max(score_bot) > 0.35 {
-                    let ys = if score_top >= score_bot {
+                if score_top.max(score_bot) > 0.30 {
+                    recovered_ys = Some(if score_top >= score_bot {
                         [
                             cand_top,
                             merged[i].y_center,
@@ -236,33 +292,88 @@ pub fn detect_staves(img: &BinaryImage) -> Vec<DetectedStaff> {
                             merged[i + 3].y_center,
                             cand_bot,
                         ]
+                    });
+                }
+            } else {
+                // Interior missing line: exactly one gap is ~2*sp and the other two are ~sp.
+                let mut sorted_d = ds3;
+                sorted_d.sort_by(|a, b| a.total_cmp(b));
+                let sp_est = 0.5 * (sorted_d[0] + sorted_d[1]);
+                if sp_est >= min_sp
+                    && sp_est <= max_sp
+                    && sorted_d[1] / sorted_d[0] <= 1.22
+                    && (sorted_d[2] / sp_est - 2.0).abs() <= 0.28
+                {
+                    let (ys, miss_y) = if (d0 - sorted_d[2]).abs() < 1e-3 {
+                        let my = 0.5 * (merged[i].y_center + merged[i + 1].y_center);
+                        (
+                            [
+                                merged[i].y_center,
+                                my,
+                                merged[i + 1].y_center,
+                                merged[i + 2].y_center,
+                                merged[i + 3].y_center,
+                            ],
+                            my,
+                        )
+                    } else if (d1 - sorted_d[2]).abs() < 1e-3 {
+                        let my = 0.5 * (merged[i + 1].y_center + merged[i + 2].y_center);
+                        (
+                            [
+                                merged[i].y_center,
+                                merged[i + 1].y_center,
+                                my,
+                                merged[i + 2].y_center,
+                                merged[i + 3].y_center,
+                            ],
+                            my,
+                        )
+                    } else {
+                        let my = 0.5 * (merged[i + 2].y_center + merged[i + 3].y_center);
+                        (
+                            [
+                                merged[i].y_center,
+                                merged[i + 1].y_center,
+                                merged[i + 2].y_center,
+                                my,
+                                merged[i + 3].y_center,
+                            ],
+                            my,
+                        )
                     };
-                    let (x_left, x_right) = find_staff_x_bounds(img, &ys, sp);
-                    if x_right > x_left + (w / 4) {
-                        let thick = (0..4).map(|k| merged[i + k].thickness).sum::<f32>() / 4.0;
-                        let (strip_xs, line_ys, refined_thick) =
-                            track_staff_curves(img, &ys, sp, x_left, x_right, thick);
-                        let mut med_ys = [0.0f32; 5];
-                        for l in 0..5 {
-                            let mut tmp = line_ys[l].clone();
-                            tmp.sort_by(|a, b| a.total_cmp(b));
-                            med_ys[l] = tmp[tmp.len() / 2];
-                        }
-                        let refined_sp = (med_ys[4] - med_ys[0]) / 4.0;
-                        staves.push(DetectedStaff {
-                            index: staves.len(),
-                            line_ys,
-                            strip_xs,
-                            median_ys: med_ys,
-                            interline: refined_sp,
-                            line_thickness: refined_thick,
-                            x_left,
-                            x_right,
-                            brace_to_next: false,
-                        });
-                        i += 4;
-                        continue;
+                    if strip_row_coverage_at(img, miss_y, w / 2, strip_w) > 0.25 {
+                        recovered_ys = Some(ys);
                     }
+                }
+            }
+
+            if let Some(ys) = recovered_ys {
+                let sp = (ys[4] - ys[0]) / 4.0;
+                let (x_left, x_right) = find_staff_x_bounds(img, &ys, sp);
+                if x_right > x_left + (w / 4) {
+                    let thick = (0..4).map(|k| merged[i + k].thickness).sum::<f32>() / 4.0;
+                    let (strip_xs, line_ys, refined_thick) =
+                        track_staff_curves(img, &ys, sp, x_left, x_right, thick);
+                    let mut med_ys = [0.0f32; 5];
+                    for l in 0..5 {
+                        let mut tmp = line_ys[l].clone();
+                        tmp.sort_by(|a, b| a.total_cmp(b));
+                        med_ys[l] = tmp[tmp.len() / 2];
+                    }
+                    let refined_sp = (med_ys[4] - med_ys[0]) / 4.0;
+                    staves.push(DetectedStaff {
+                        index: staves.len(),
+                        line_ys,
+                        strip_xs,
+                        median_ys: med_ys,
+                        interline: refined_sp,
+                        line_thickness: refined_thick,
+                        x_left,
+                        x_right,
+                        brace_to_next: false,
+                    });
+                    i += 4;
+                    continue;
                 }
             }
         }
@@ -384,22 +495,34 @@ fn track_staff_curves(
     let search_half = (sp * 0.35).round().max(3.0) as i32;
 
     let mut strip_xs = Vec::with_capacity(num_strips);
-    let mut line_ys: [Vec<f32>; 5] = Default::default();
-    let mut thick_samples: Vec<usize> = Vec::new();
-
+    let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(num_strips);
     for s in 0..num_strips {
         let sx0 = x_left + (s as f32 * strip_w) as usize;
         let sx1 = (x_left + ((s + 1) as f32 * strip_w) as usize).min(x_right + 1);
-        if sx1 <= sx0 {
-            continue;
+        if sx1 > sx0 {
+            strip_xs.push((sx0 + sx1) as f32 * 0.5);
+            bounds.push((sx0, sx1));
         }
-        strip_xs.push((sx0 + sx1) as f32 * 0.5);
+    }
+    let actual_strips = bounds.len();
+    let mut line_ys: [Vec<f32>; 5] = [
+        vec![0.0; actual_strips],
+        vec![0.0; actual_strips],
+        vec![0.0; actual_strips],
+        vec![0.0; actual_strips],
+        vec![0.0; actual_strips],
+    ];
+    let mut thick_samples: Vec<usize> = Vec::new();
+    if actual_strips == 0 {
+        return (strip_xs, line_ys, fallback_thick.clamp(1.0, 5.0));
+    }
+
+    let track_one = |s: usize, prev_ys: &[f32; 5], thick_samples: &mut Vec<usize>| -> [f32; 5] {
+        let (sx0, sx1) = bounds[s];
+        let mut out = *prev_ys;
+        let mut deltas: Vec<f32> = Vec::with_capacity(5);
         for l in 0..5 {
-            let expected = if let Some(&prev) = line_ys[l].last() {
-                prev
-            } else {
-                init_ys[l]
-            };
+            let expected = prev_ys[l];
             let yc = expected.round() as i32;
             let mut best_y = expected;
             let mut best_cnt = 0usize;
@@ -415,7 +538,6 @@ fn track_staff_curves(
                     best_y = yy as f32;
                 }
             }
-            // Refine centroid within +/-2 px around best_y and estimate local thickness
             if best_cnt >= (sx1 - sx0) / 3 {
                 let by = best_y.round() as i32;
                 let mut wy = 0.0f32;
@@ -441,8 +563,41 @@ fn track_staff_curves(
                 if t_cnt > 0 && t_cnt <= 8 {
                     thick_samples.push(t_cnt);
                 }
+                out[l] = best_y;
+                deltas.push(best_y - expected);
             }
-            line_ys[l].push(best_y);
+        }
+        // Keep the 5 lines rigidly parallel if a heavy beam/slur pulls a single line > 0.25*sp off the median shift.
+        if deltas.len() >= 3 {
+            deltas.sort_by(|a, b| a.total_cmp(b));
+            let med_d = deltas[deltas.len() / 2];
+            for l in 0..5 {
+                if (out[l] - (prev_ys[l] + med_d)).abs() > sp * 0.24 {
+                    out[l] = prev_ys[l] + med_d;
+                }
+            }
+        }
+        out
+    };
+
+    // Track from the CENTER strip outward (both left and right) so `init_ys` always starts locked cleanly!
+    let mid = actual_strips / 2;
+    let center_ys = track_one(mid, init_ys, &mut thick_samples);
+    for l in 0..5 {
+        line_ys[l][mid] = center_ys[l];
+    }
+    let mut prev = center_ys;
+    for s in (mid + 1)..actual_strips {
+        prev = track_one(s, &prev, &mut thick_samples);
+        for l in 0..5 {
+            line_ys[l][s] = prev[l];
+        }
+    }
+    let mut prev = center_ys;
+    for s in (0..mid).rev() {
+        prev = track_one(s, &prev, &mut thick_samples);
+        for l in 0..5 {
+            line_ys[l][s] = prev[l];
         }
     }
 
@@ -636,5 +791,30 @@ mod tests {
         assert_eq!(nostaff.get(500, 100), 0, "staff line should be erased");
         assert_eq!(nostaff.get(300, 100), 1, "stem crossing staff line must be preserved");
         assert_eq!(nostaff.get(300, 130), 1);
+    }
+
+    #[test]
+    fn recovers_missing_interior_staff_line() {
+        let w = 1000;
+        let h = 400;
+        let mut img = BinaryImage::new(w, h);
+        // 5-line staff with sp=14, middle line (l=2, y=128) broken/faint except in center!
+        for l in 0..5 {
+            let y = 100 + l * 14;
+            if l == 2 {
+                for x in 460..540 {
+                    img.set(x, y, 1);
+                    img.set(x, y + 1, 1);
+                }
+            } else {
+                for x in 100..900 {
+                    img.set(x, y, 1);
+                    img.set(x, y + 1, 1);
+                }
+            }
+        }
+        let staves = detect_staves(&img);
+        assert_eq!(staves.len(), 1, "should recover staff with missing interior line");
+        assert!((staves[0].interline - 14.0).abs() < 1.2);
     }
 }

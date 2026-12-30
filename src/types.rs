@@ -305,6 +305,10 @@ pub struct RawNotehead {
     pub stem_dir: StemDir,
     pub stem_x: Option<f32>,
     pub beam_count: u8,
+    #[serde(default)]
+    pub beam_left: u8,
+    #[serde(default)]
+    pub beam_right: u8,
     pub flag_count: u8,
     pub has_staccato: bool,
     pub has_accent: bool,
@@ -412,6 +416,8 @@ pub struct SolvedNote {
     pub beam_continue: bool,
     pub beam_end: bool,
     pub beam_level: u8,
+    #[serde(default)]
+    pub beam_states: Vec<BeamState>,
     pub tie_start: bool,
     pub tie_stop: bool,
     pub slur_start: bool,
@@ -421,7 +427,34 @@ pub struct SolvedNote {
     pub accent: bool,
     pub tuplet_actual: Option<u8>,
     pub tuplet_normal: Option<u8>,
+    #[serde(default)]
+    pub tuplet_start: bool,
+    #[serde(default)]
+    pub tuplet_stop: bool,
+    #[serde(default)]
+    pub clef_before: Option<ClefKind>,
     pub x: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BeamState {
+    Begin,
+    Continue,
+    End,
+    ForwardHook,
+    BackwardHook,
+}
+
+impl BeamState {
+    pub fn xml_name(self) -> &'static str {
+        match self {
+            BeamState::Begin => "begin",
+            BeamState::Continue => "continue",
+            BeamState::End => "end",
+            BeamState::ForwardHook => "forward hook",
+            BeamState::BackwardHook => "backward hook",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -494,7 +527,9 @@ pub struct SymbolStats {
     pub beams: usize,
     pub accidentals: usize,
     pub dots: usize,
+    pub emitted_dots: usize,
     pub trills: usize,
+    pub emitted_trills: usize,
     pub dynamics: usize,
     pub wedges: usize,
     pub slurs: usize,

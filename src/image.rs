@@ -92,20 +92,21 @@ impl BinaryImage {
             .collect()
     }
 
-    /// Estimate page skew angle (degrees) using coarse-to-fine projection variance maximization.
+    /// Estimate page skew angle (degrees) using coarse-to-fine projection variance maximization
+    /// over vertical top-edge ink transitions (`row[x] == 1 && prev_row[x] == 0`) with `step_y = 1`
+    /// to eliminate vertical-subsampling Moiré aliasing at 0.0 deg.
     pub fn estimate_skew_deg(&self) -> f64 {
-        // Subsample ink coordinates into a compact list (stride 2x2 on edge/row bands) for speed.
-        // Use horizontal projection sharpness of sparse ink points sampled from rows carrying strong ink.
-        let step_x = (self.width / 650).max(1);
-        let step_y = (self.height / 900).max(1);
-        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(60_000);
+        let step_x = (self.width / 320).max(1);
+        let mut pts: Vec<(f32, f32)> = Vec::with_capacity(48_000);
         let cx = self.width as f32 * 0.5;
         let cy = self.height as f32 * 0.5;
-        for y in (0..self.height).step_by(step_y) {
+        // Sample full-density vertical edges (step_y = 1) so horizontal staff lines never alias with 0 deg!
+        for y in 1..self.height {
+            let prev = self.row(y - 1);
             let row = self.row(y);
             let mut x = 0;
             while x < self.width {
-                if row[x] != 0 {
+                if row[x] != 0 && prev[x] == 0 {
                     pts.push((x as f32 - cx, y as f32 - cy));
                 }
                 x += step_x;
@@ -114,10 +115,14 @@ impl BinaryImage {
         if pts.len() < 100 {
             return 0.0;
         }
+        // Cap point count evenly if page is extremely dense (keeps skew estimation < ~8 ms).
+        if pts.len() > 60_000 {
+            let stride = (pts.len() / 50_000).max(2);
+            pts = pts.into_iter().step_by(stride).collect();
+        }
 
-        // Quantize rotated y into bins of height step_y (fine enough to capture ~0.05 deg tilt across width).
-        let bin_scale = 1.0_f32 / (step_y as f32 * 0.5).max(1.0);
-        let max_bins = ((self.height as f32 * bin_scale) as usize) + 64;
+        // 1-px vertical bins preserve razor-sharp peaks even for +/-0.05 deg tilt.
+        let max_bins = self.height + 160;
         let offset = max_bins as f32 * 0.5;
 
         let score_angle = |deg: f64| -> f64 {
@@ -126,7 +131,7 @@ impl BinaryImage {
             let c = rad.cos();
             let mut bins = vec![0u32; max_bins];
             for &(px, py) in &pts {
-                let ry = (-px * s + py * c) * bin_scale + offset;
+                let ry = -px * s + py * c + offset;
                 let idx = ry as i32;
                 if idx >= 0 && (idx as usize) < max_bins {
                     bins[idx as usize] += 1;
